@@ -407,7 +407,13 @@ function worldUpdateBomb(world, bomb, audio) {
         audio.play('bounce');
       }
     }
-    if (bomb.onGround || bomb.stuckTo?.conveyor) bomb.x += bomb.stuckTo?.conveyor || 0;
+    const conveyorSupport = worldActivePlatforms(world).find((platform) => (
+      platform.conveyor &&
+      bomb.x + bomb.w > platform.x &&
+      bomb.x < platform.x + platform.w &&
+      Math.abs(bomb.y + bomb.h - platform.y) <= 2
+    ));
+    if (conveyorSupport) bomb.x += conveyorSupport.conveyor;
   } else if (bomb.stuckTo?.conveyor) {
     bomb.x += bomb.stuckTo.conveyor;
   }
@@ -652,9 +658,9 @@ function worldUpdateSurvival(world, audio) {
     survival.spawned += 1;
     survival.spawnTimer = Math.max(45, 150 - survival.wave * 6);
   }
-  if (survival.kills > 0 && survival.kills % 5 === 0 && survival.lastWaveKills !== survival.kills) {
-    survival.lastWaveKills = survival.kills;
-    survival.wave += 1;
+  const nextWave = Math.floor(survival.kills / 5) + 1;
+  if (nextWave > survival.wave) {
+    survival.wave = nextWave;
     audio.play('wave');
   }
 }
@@ -684,7 +690,7 @@ export function createWorld(level, mode = 'campaign') {
     chainWindow: mode === 'chain' ? 90 : SCORING.chainWindowFrames,
     time: 0, status: 'playing', exitActive: false, hiddenCollected: false,
     shake: 0, rng: createRng((source.id || 1) * 997 + 17),
-    survival: { wave: 1, spawnTimer: 90, spawned: 0, kills: 0, lastWaveKills: 0 },
+    survival: { wave: 1, spawnTimer: 90, spawned: 0, kills: 0 },
     audio: null,
   };
   const plantPlatforms = source.plantSpots.map((spot) => ({

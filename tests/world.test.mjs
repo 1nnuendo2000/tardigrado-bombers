@@ -84,3 +84,22 @@ test('tutti i 100 stage possono soddisfare la propria condizione di vittoria', (
     assert.equal(world.status, 'won', `stage ${level.id}`);
   }
 });
+
+test('i nastri trasportatori muovono le bombe al contatto', () => {
+  const world = createWorld(getLevelById(81));
+  world.enemies = [];
+  const platform = world.platforms.find((candidate) => candidate.conveyor);
+  const bomb = createBomb(platform.x + 12, platform.y - 10, 0, 0);
+  bomb.maxBounces = 99;
+  const initialX = bomb.x;
+  world.bombs = [bomb];
+  updateWorld(world, noInput, audio);
+  assert.ok(bomb.x > initialX);
+});
+
+test('le ondate survival avanzano anche con più uccisioni nella stessa esplosione', () => {
+  const world = createWorld(getLevelById(1), 'survival');
+  world.survival.kills = 6;
+  updateWorld(world, noInput, audio);
+  assert.equal(world.survival.wave, 2);
+});

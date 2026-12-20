@@ -4,7 +4,7 @@
 
 Comando: `npm test` (Node.js 22, zero dipendenze).
 
-Risultato corrente: **16 test automatici superati**. È stata inoltre eseguita una simulazione di 360 frame su ciascuno dei 100 stage e di 600 frame sulle modalità sopravvivenza/catena, senza errori di runtime.
+Risultato corrente: **18 test automatici superati**. È stata inoltre eseguita una simulazione di 360 frame su ciascuno dei 100 stage e di 600 frame sulle modalità sopravvivenza/catena, senza errori di runtime.
 
 | # | Criterio | Evidenza automatica / implementazione | Verifica manuale in Chrome |
 |---|---|---|---|
