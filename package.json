@@ -1,0 +1,10 @@
+{
+  "name": "tardigrado-bombers",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Arcade 2D single-player senza dipendenze, con Canvas 2D e Web Audio API.",
+  "scripts": {
+    "test": "node --test tests/*.test.mjs"
+  }
+}

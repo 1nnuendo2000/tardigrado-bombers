@@ -1,0 +1,3239 @@
+<!doctype html>
+<html lang="it">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Tardigrado Bombers</title>
+  <style>
+    html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; background: #000; }
+    body { display: flex; align-items: center; justify-content: center; }
+    canvas { display: block; image-rendering: pixelated; image-rendering: crisp-edges; background: #000; }
+  </style>
+</head>
+<body>
+  <canvas id="game" width="384" height="224" aria-label="Tardigrado Bombers"></canvas>
+  <script type="module">
+// ---- engine/utils.js ----
+const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
+
+const lerp = (from, to, amount) => from + (to - from) * amount;
+
+const approach = (value, target, amount) => {
+  if (value < target) return Math.min(value + amount, target);
+  if (value > target) return Math.max(value - amount, target);
+  return target;
+};
+
+const sign = (value) => Math.sign(value) || 0;
+
+const rectsOverlap = (a, b) => (
+  a.x < b.x + b.w &&
+  a.x + a.w > b.x &&
+  a.y < b.y + b.h &&
+  a.y + a.h > b.y
+);
+
+const pointInRect = (x, y, rect) => (
+  x >= rect.x && x <= rect.x + rect.w && y >= rect.y && y <= rect.y + rect.h
+);
+
+const distanceBetween = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+
+const formatTime = (frames) => {
+  const totalSeconds = Math.max(0, frames / 60);
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = Math.floor(totalSeconds % 60);
+  const hundredths = Math.floor((totalSeconds % 1) * 100);
+  return `${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}.${String(hundredths).padStart(2, '0')}`;
+};
+
+const createRng = (seed = 1) => {
+  let state = seed >>> 0;
+  return () => {
+    state = (state * 1664525 + 1013904223) >>> 0;
+    return state / 4294967296;
+  };
+};
+
+const chooseRng = (rng, values) => values[Math.floor(rng() * values.length) % values.length];
+
+
+// ---- engine/loop.js ----
+// Loop a timestep fisso: update a 60 Hz, render con requestAnimationFrame.
+function createFixedLoop(update, render, framesPerSecond = 60) {
+  const stepMilliseconds = 1000 / framesPerSecond;
+  let previousTime = 0;
+  let accumulator = 0;
+  let animationFrame = 0;
+  let running = false;
+
+  const frame = (time) => {
+    if (!running) return;
+    if (!previousTime) previousTime = time;
+    const elapsed = Math.min(250, time - previousTime);
+    previousTime = time;
+    accumulator += elapsed;
+    while (accumulator >= stepMilliseconds) {
+      update(stepMilliseconds / 1000);
+      accumulator -= stepMilliseconds;
+    }
+    render(accumulator / stepMilliseconds);
+    animationFrame = requestAnimationFrame(frame);
+  };
+
+  return {
+    start() {
+      if (running) return;
+      running = true;
+      previousTime = 0;
+      accumulator = 0;
+      animationFrame = requestAnimationFrame(frame);
+    },
+    stop() {
+      running = false;
+      cancelAnimationFrame(animationFrame);
+    },
+    get running() {
+      return running;
+    },
+  };
+}
+
+
+// ---- engine/storage.js ----
+const STORAGE_DEFAULTS = {
+  highScore: 0,
+  settings: {
+    sfx: 0.8,
+    music: 0.45,
+    shake: true,
+    crt: false,
+  },
+  progress: {
+    unlocked: 1,
+    completed: [],
+  },
+  records: {
+    timeAttack: {},
+    survival: 0,
+    chain: 0,
+  },
+  bindings: {},
+};
+
+const storageClone = (value) => JSON.parse(JSON.stringify(value));
+
+const storageMerge = (base, saved) => {
+  if (!saved || typeof saved !== 'object') return storageClone(base);
+  const result = Array.isArray(base) ? [...base] : { ...base };
+  for (const [key, value] of Object.entries(saved)) {
+    if (value && typeof value === 'object' && !Array.isArray(value) && base[key] && typeof base[key] === 'object') {
+      result[key] = storageMerge(base[key], value);
+    } else {
+      result[key] = value;
+    }
+  }
+  return result;
+};
+
+function createStorage(key = 'tardigrado-bombers-v1') {
+  let memory = null;
+  let available = true;
+  try {
+    const probe = `${key}-probe`;
+    localStorage.setItem(probe, '1');
+    localStorage.removeItem(probe);
+  } catch {
+    available = false;
+  }
+
+  const read = () => {
+    try {
+      const raw = available ? localStorage.getItem(key) : memory;
+      return raw ? JSON.parse(raw) : null;
+    } catch {
+      return null;
+    }
+  };
+
+  let data = storageMerge(STORAGE_DEFAULTS, read());
+
+  const save = () => {
+    const raw = JSON.stringify(data);
+    if (available) {
+      try {
+        localStorage.setItem(key, raw);
+      } catch {
+        available = false;
+        memory = raw;
+      }
+    } else {
+      memory = raw;
+    }
+  };
+
+  return {
+    get data() {
+      return data;
+    },
+    save,
+    update(mutator) {
+      mutator(data);
+      save();
+    },
+    reset() {
+      data = storageClone(STORAGE_DEFAULTS);
+      save();
+    },
+  };
+}
+
+
+// ---- engine/pixel-font.js ----
+const PIXEL_GLYPHS = {
+  A: [14, 17, 17, 31, 17, 17, 17], B: [30, 17, 17, 30, 17, 17, 30],
+  C: [14, 17, 16, 16, 16, 17, 14], D: [30, 17, 17, 17, 17, 17, 30],
+  E: [31, 16, 16, 30, 16, 16, 31], F: [31, 16, 16, 30, 16, 16, 16],
+  G: [14, 17, 16, 23, 17, 17, 15], H: [17, 17, 17, 31, 17, 17, 17],
+  I: [14, 4, 4, 4, 4, 4, 14], J: [7, 2, 2, 2, 18, 18, 12],
+  K: [17, 18, 20, 24, 20, 18, 17], L: [16, 16, 16, 16, 16, 16, 31],
+  M: [17, 27, 21, 21, 17, 17, 17], N: [17, 25, 21, 19, 17, 17, 17],
+  O: [14, 17, 17, 17, 17, 17, 14], P: [30, 17, 17, 30, 16, 16, 16],
+  Q: [14, 17, 17, 17, 21, 18, 13], R: [30, 17, 17, 30, 20, 18, 17],
+  S: [15, 16, 16, 14, 1, 1, 30], T: [31, 4, 4, 4, 4, 4, 4],
+  U: [17, 17, 17, 17, 17, 17, 14], V: [17, 17, 17, 17, 17, 10, 4],
+  W: [17, 17, 17, 21, 21, 21, 10], X: [17, 17, 10, 4, 10, 17, 17],
+  Y: [17, 17, 10, 4, 4, 4, 4], Z: [31, 1, 2, 4, 8, 16, 31],
+  0: [14, 17, 19, 21, 25, 17, 14], 1: [4, 12, 4, 4, 4, 4, 14],
+  2: [14, 17, 1, 2, 4, 8, 31], 3: [30, 1, 1, 14, 1, 1, 30],
+  4: [2, 6, 10, 18, 31, 2, 2], 5: [31, 16, 16, 30, 1, 1, 30],
+  6: [14, 16, 16, 30, 17, 17, 14], 7: [31, 1, 2, 4, 8, 8, 8],
+  8: [14, 17, 17, 14, 17, 17, 14], 9: [14, 17, 17, 15, 1, 1, 14],
+  ' ': [0, 0, 0, 0, 0, 0, 0], '.': [0, 0, 0, 0, 0, 12, 12],
+  ',': [0, 0, 0, 0, 12, 4, 8], ':': [0, 12, 12, 0, 12, 12, 0],
+  ';': [0, 12, 12, 0, 12, 4, 8], '!': [4, 4, 4, 4, 4, 0, 4],
+  '?': [14, 17, 1, 2, 4, 0, 4], "'": [4, 4, 8, 0, 0, 0, 0],
+  '"': [10, 10, 0, 0, 0, 0, 0], '-': [0, 0, 0, 31, 0, 0, 0],
+  '+': [0, 4, 4, 31, 4, 4, 0], '/': [1, 2, 2, 4, 8, 8, 16],
+  '\\': [16, 8, 8, 4, 2, 2, 1], '(': [2, 4, 8, 8, 8, 4, 2],
+  ')': [8, 4, 2, 2, 2, 4, 8], '[': [14, 8, 8, 8, 8, 8, 14],
+  ']': [14, 2, 2, 2, 2, 2, 14], '<': [2, 4, 8, 16, 8, 4, 2],
+  '>': [8, 4, 2, 1, 2, 4, 8], '=': [0, 0, 31, 0, 31, 0, 0],
+  '*': [0, 21, 14, 31, 14, 21, 0], '%': [17, 1, 2, 4, 8, 16, 17],
+  '#': [10, 31, 10, 10, 31, 10, 0], '&': [12, 18, 20, 8, 21, 18, 13],
+  '@': [14, 17, 23, 21, 23, 16, 14], _: [0, 0, 0, 0, 0, 0, 31],
+  '|': [4, 4, 4, 4, 4, 4, 4], '^': [4, 10, 17, 0, 0, 0, 0],
+  '~': [0, 0, 9, 22, 0, 0, 0, 0],
+};
+
+const PIXEL_ACCENTS = { À: 'A', È: 'E', É: 'E', Ì: 'I', Ò: 'O', Ù: 'U' };
+
+function measurePixelText(text, scale = 1) {
+  const length = String(text).length;
+  return length ? (length * 6 - 1) * scale : 0;
+}
+
+function drawPixelText(context, text, x, y, options = {}) {
+  const { color = '#ffffff', scale = 1, align = 'left', shadow = null } = options;
+  const value = String(text).toUpperCase();
+  const width = measurePixelText(value, scale);
+  let startX = x;
+  if (align === 'center') startX -= Math.floor(width / 2);
+  if (align === 'right') startX -= width;
+  if (shadow) drawPixelText(context, value, startX + scale, y + scale, { color: shadow, scale, align: 'left' });
+  context.fillStyle = color;
+  let cursor = startX;
+  for (const rawCharacter of value) {
+    const accented = PIXEL_ACCENTS[rawCharacter];
+    const character = accented || rawCharacter;
+    const glyph = PIXEL_GLYPHS[character] || PIXEL_GLYPHS['?'];
+    for (let row = 0; row < 7; row += 1) {
+      const bits = glyph[row];
+      for (let column = 0; column < 5; column += 1) {
+        if (bits & (1 << (4 - column))) {
+          context.fillRect(cursor + column * scale, y + row * scale, scale, scale);
+        }
+      }
+    }
+    if (accented) {
+      context.fillRect(cursor + scale, y - scale, scale, scale);
+      context.fillRect(cursor + 3 * scale, y - scale, scale, scale);
+    }
+    cursor += 6 * scale;
+  }
+}
+
+
+// ---- engine/input.js ----
+// Input tastiera/gamepad con stati edge-triggered e remapping persistito.
+const DEFAULT_BINDINGS = {
+  left: ['ArrowLeft', 'KeyA'],
+  right: ['ArrowRight', 'KeyD'],
+  up: ['ArrowUp', 'KeyW'],
+  down: ['ArrowDown', 'KeyS'],
+  jump: ['KeyZ', 'KeyJ'],
+  bomb: ['KeyX', 'KeyK'],
+  pause: ['Escape', 'KeyP'],
+  confirm: ['Enter', 'KeyZ', 'KeyJ'],
+  cancel: ['Escape', 'KeyX', 'KeyK'],
+};
+
+function formatKeyCode(code) {
+  const names = {
+    ArrowLeft: 'FRECCIA SX', ArrowRight: 'FRECCIA D', ArrowUp: 'FRECCIA SU', ArrowDown: 'FRECCIA GIÙ',
+    Escape: 'ESC', Enter: 'INVIO', Space: 'SPAZIO', ShiftLeft: 'MAIUSC', ControlLeft: 'CTRL',
+  };
+  if (names[code]) return names[code];
+  if (code.startsWith('Key')) return code.slice(3);
+  if (code.startsWith('Digit')) return code.slice(5);
+  return code.toUpperCase();
+}
+
+function createInputManager(storage) {
+  const bindings = storageMergeBindings(DEFAULT_BINDINGS, storage.data.bindings);
+  const keyboardDown = new Set();
+  const keyboardPressed = new Set();
+  const keyboardReleased = new Set();
+  const down = new Set();
+  const pressed = new Set();
+  const released = new Set();
+  const previousGamepad = new Set();
+  let remapAction = null;
+
+  function storageMergeBindings(defaults, saved) {
+    const result = {};
+    for (const [action, codes] of Object.entries(defaults)) {
+      result[action] = Array.isArray(saved?.[action]) && saved[action].length ? [...saved[action]] : [...codes];
+    }
+    return result;
+  }
+
+  function actionsForCode(code) {
+    return Object.entries(bindings).filter(([, codes]) => codes.includes(code)).map(([action]) => action);
+  }
+
+  function onKeyDown(event) {
+    if (remapAction) {
+      event.preventDefault();
+      bindings[remapAction] = [event.code];
+      storage.update((data) => {
+        data.bindings = JSON.parse(JSON.stringify(bindings));
+      });
+      remapAction = null;
+      return;
+    }
+    const actions = actionsForCode(event.code);
+    if (!actions.length) return;
+    event.preventDefault();
+    for (const action of actions) {
+      if (!keyboardDown.has(action)) keyboardPressed.add(action);
+      keyboardDown.add(action);
+    }
+  }
+
+  function onKeyUp(event) {
+    const actions = actionsForCode(event.code);
+    for (const action of actions) {
+      keyboardDown.delete(action);
+      keyboardReleased.add(action);
+    }
+  }
+
+  function pollGamepad() {
+    const pads = navigator.getGamepads ? navigator.getGamepads() : [];
+    const pad = pads && Array.from(pads).find((candidate) => candidate && candidate.connected);
+    const current = new Set();
+    if (pad) {
+      const button = (index) => Boolean(pad.buttons[index]?.pressed);
+      const axisX = pad.axes[0] || 0;
+      const axisY = pad.axes[1] || 0;
+      if (axisX < -0.45 || button(14)) current.add('left');
+      if (axisX > 0.45 || button(15)) current.add('right');
+      if (axisY < -0.45 || button(12)) current.add('up');
+      if (axisY > 0.45 || button(13)) current.add('down');
+      if (button(0)) {
+        current.add('jump');
+        current.add('confirm');
+      }
+      if (button(1) || button(2)) {
+        current.add('bomb');
+        current.add('cancel');
+      }
+      if (button(8)) current.add('cancel');
+      if (button(9)) {
+        current.add('pause');
+        current.add('confirm');
+      }
+    }
+    for (const action of current) {
+      if (!previousGamepad.has(action)) pressed.add(action);
+      down.add(action);
+    }
+    for (const action of previousGamepad) {
+      if (!current.has(action)) released.add(action);
+    }
+    for (const action of current) down.add(action);
+    for (const action of keyboardDown) down.add(action);
+    for (const action of keyboardPressed) pressed.add(action);
+    for (const action of keyboardReleased) released.add(action);
+    for (const action of previousGamepad) {
+      if (!current.has(action) && !keyboardDown.has(action)) down.delete(action);
+    }
+    previousGamepad.clear();
+    for (const action of current) previousGamepad.add(action);
+  }
+
+  window.addEventListener('keydown', onKeyDown, { passive: false });
+  window.addEventListener('keyup', onKeyUp);
+  window.addEventListener('blur', () => {
+    keyboardDown.clear();
+    down.clear();
+  });
+
+  return {
+    update() {
+      down.clear();
+      pressed.clear();
+      released.clear();
+      pollGamepad();
+    },
+    endFrame() {
+      keyboardPressed.clear();
+      keyboardReleased.clear();
+      pressed.clear();
+      released.clear();
+    },
+    isDown(action) {
+      return down.has(action);
+    },
+    wasPressed(action) {
+      return pressed.has(action);
+    },
+    wasReleased(action) {
+      return released.has(action);
+    },
+    anyPressed() {
+      return pressed.size > 0;
+    },
+    beginRemap(action) {
+      remapAction = action;
+    },
+    cancelRemap() {
+      remapAction = null;
+    },
+    get remapAction() {
+      return remapAction;
+    },
+    get bindings() {
+      return bindings;
+    },
+  };
+}
+
+
+// ---- engine/canvas.js ----
+function createCanvasScaler(canvas, width = 384, height = 224) {
+  canvas.width = width;
+  canvas.height = height;
+  const context = canvas.getContext('2d', { alpha: false });
+  context.imageSmoothingEnabled = false;
+
+  const resize = () => {
+    const scale = Math.min(window.innerWidth / width, window.innerHeight / height);
+    canvas.style.width = `${Math.max(1, Math.floor(width * scale))}px`;
+    canvas.style.height = `${Math.max(1, Math.floor(height * scale))}px`;
+    context.imageSmoothingEnabled = false;
+  };
+
+  window.addEventListener('resize', resize);
+  resize();
+  return { context, resize };
+}
+
+
+// ---- audio/audio.js ----
+// Web Audio API: SFX e due musiche procedurali, senza file audio esterni.
+function createAudioSystem(storage) {
+  let context = null;
+  let master = null;
+  let sfxBus = null;
+  let musicBus = null;
+  let noiseBuffer = null;
+  let currentTrack = null;
+  let nextNoteTime = 0;
+  let step = 0;
+
+  const ensureContext = () => {
+    if (context) return context;
+    const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+    if (!AudioContextClass) return null;
+    context = new AudioContextClass();
+    master = context.createGain();
+    sfxBus = context.createGain();
+    musicBus = context.createGain();
+    sfxBus.connect(master);
+    musicBus.connect(master);
+    master.connect(context.destination);
+    noiseBuffer = context.createBuffer(1, context.sampleRate, context.sampleRate);
+    const channel = noiseBuffer.getChannelData(0);
+    for (let index = 0; index < channel.length; index += 1) channel[index] = Math.random() * 2 - 1;
+    return context;
+  };
+
+  const applyVolumes = () => {
+    if (!context) return;
+    const { sfx, music } = storage.data.settings;
+    sfxBus.gain.setTargetAtTime(sfx, context.currentTime, 0.02);
+    musicBus.gain.setTargetAtTime(music * 0.55, context.currentTime, 0.02);
+    master.gain.setTargetAtTime(0.9, context.currentTime, 0.02);
+  };
+
+  const tone = (frequency, duration, options = {}) => {
+    if (!context) return;
+    const {
+      type = 'square', volume = 0.18, when = context.currentTime,
+      slide = 0, destination = sfxBus,
+    } = options;
+    const oscillator = context.createOscillator();
+    const gain = context.createGain();
+    oscillator.type = type;
+    oscillator.frequency.setValueAtTime(Math.max(20, frequency), when);
+    if (slide) oscillator.frequency.exponentialRampToValueAtTime(Math.max(20, frequency + slide), when + duration);
+    gain.gain.setValueAtTime(0.0001, when);
+    gain.gain.exponentialRampToValueAtTime(Math.max(0.0001, volume), when + 0.008);
+    gain.gain.exponentialRampToValueAtTime(0.0001, when + duration);
+    oscillator.connect(gain);
+    gain.connect(destination);
+    oscillator.start(when);
+    oscillator.stop(when + duration + 0.02);
+  };
+
+  const noise = (duration, options = {}) => {
+    if (!context || !noiseBuffer) return;
+    const { volume = 0.2, when = context.currentTime, frequency = 1200, destination = sfxBus } = options;
+    const source = context.createBufferSource();
+    const filter = context.createBiquadFilter();
+    const gain = context.createGain();
+    source.buffer = noiseBuffer;
+    filter.type = 'lowpass';
+    filter.frequency.setValueAtTime(frequency, when);
+    gain.gain.setValueAtTime(volume, when);
+    gain.gain.exponentialRampToValueAtTime(0.0001, when + duration);
+    source.connect(filter);
+    filter.connect(gain);
+    gain.connect(destination);
+    source.start(when);
+    source.stop(when + duration);
+  };
+
+  const arpeggio = (notes, options = {}) => {
+    if (!context) return;
+    const { spacing = 0.055, ...toneOptions } = options;
+    notes.forEach((note, index) => tone(note, 0.09, {
+      ...toneOptions,
+      when: context.currentTime + index * spacing,
+    }));
+  };
+
+  const effects = {
+    jump: () => tone(280, 0.13, { type: 'square', slide: 360 }),
+    throw: () => tone(170, 0.16, { type: 'sawtooth', slide: -90 }),
+    bounce: () => tone(520, 0.08, { type: 'square', slide: -220 }),
+    slime: () => {
+      tone(130, 0.2, { type: 'sine', slide: -60 });
+      noise(0.12, { volume: 0.08, frequency: 500 });
+    },
+    fuse: () => noise(0.42, { volume: 0.12, frequency: 4200 }),
+    explosion: () => {
+      noise(0.5, { volume: 0.42, frequency: 700 });
+      tone(90, 0.42, { type: 'sawtooth', slide: -55, volume: 0.28 });
+    },
+    enemyDie: () => tone(240, 0.2, { type: 'square', slide: -190 }),
+    playerDie: () => {
+      tone(420, 0.55, { type: 'sawtooth', slide: -370, volume: 0.25 });
+      noise(0.35, { volume: 0.18, frequency: 900 });
+    },
+    itemCommon: () => arpeggio([660, 880], { type: 'sine', volume: 0.16 }),
+    itemDiamond: () => arpeggio([1320, 1760, 2640], { type: 'sine', volume: 0.2, spacing: 0.07 }),
+    powerup: () => arpeggio([440, 554, 659, 880], { type: 'square', volume: 0.14 }),
+    poison: () => tone(95, 0.28, { type: 'sawtooth', slide: -35, volume: 0.16 }),
+    hurt: () => tone(150, 0.16, { type: 'square', slide: -70 }),
+    ui: () => tone(820, 0.045, { type: 'square', volume: 0.1 }),
+    shield: () => arpeggio([520, 780], { type: 'triangle', volume: 0.16 }),
+    switch: () => tone(330, 0.1, { type: 'square', slide: 220 }),
+    plant: () => tone(220, 0.18, { type: 'sine', slide: 180 }),
+    wave: () => arpeggio([330, 440, 550], { type: 'triangle', volume: 0.16 }),
+  };
+
+  const tracks = {
+    menu: {
+      tempo: 104,
+      wave: 'triangle',
+      melody: [0, 7, 12, 7, 3, 10, 12, 10, 0, 7, 15, 12, 10, 7, 3, 2],
+      bass: [0, 0, -5, -5, 3, 3, -2, -2],
+      root: 220,
+    },
+    gameplay: {
+      tempo: 144,
+      wave: 'square',
+      melody: [0, 3, 7, 10, 12, 10, 7, 3, 0, 3, 7, 12, 15, 12, 10, 7],
+      bass: [0, 0, 7, 7, 3, 3, 10, 10],
+      root: 196,
+    },
+  };
+
+  return {
+    unlock() {
+      ensureContext();
+      if (context?.state === 'suspended') context.resume();
+      applyVolumes();
+    },
+    play(name) {
+      if (!context || context.state !== 'running') return;
+      applyVolumes();
+      effects[name]?.();
+    },
+    setMusic(track) {
+      if (currentTrack === track) return;
+      currentTrack = track;
+      step = 0;
+      if (context) nextNoteTime = context.currentTime + 0.05;
+    },
+    update() {
+      if (!context || context.state !== 'running' || !currentTrack || !tracks[currentTrack]) return;
+      applyVolumes();
+      const track = tracks[currentTrack];
+      const stepDuration = 60 / track.tempo / 2;
+      if (!nextNoteTime) nextNoteTime = context.currentTime + 0.05;
+      while (nextNoteTime < context.currentTime + 0.18) {
+        const note = track.melody[step % track.melody.length];
+        const frequency = track.root * (2 ** (note / 12));
+        tone(frequency, stepDuration * 0.72, {
+          type: track.wave, volume: 0.075, when: nextNoteTime, destination: musicBus,
+        });
+        if (step % 2 === 0) {
+          const bassNote = track.bass[Math.floor(step / 2) % track.bass.length];
+          tone(track.root / 2 * (2 ** (bassNote / 12)), stepDuration * 1.6, {
+            type: 'triangle', volume: 0.09, when: nextNoteTime, destination: musicBus,
+          });
+        }
+        nextNoteTime += stepDuration;
+        step += 1;
+      }
+    },
+    get ready() {
+      return Boolean(context && context.state === 'running');
+    },
+  };
+}
+
+
+// ---- game/config.js ----
+// Costanti di gioco, fisica e regole delle 10 macro-aree.
+const VIEW_WIDTH = 384;
+const VIEW_HEIGHT = 224;
+const LEVEL_WIDTH = 548;
+const LEVEL_HEIGHT = 224;
+const FIXED_FPS = 60;
+const VISIBLE_LEVEL_RATIO = VIEW_WIDTH / LEVEL_WIDTH;
+
+const PHYSICS = {
+  gravity: 0.34,
+  maxFallSpeed: 7,
+  playerSpeed: 2.05,
+  playerAcceleration: 0.32,
+  playerAirAcceleration: 0.18,
+  playerFriction: 0.24,
+  slipperyFriction: 0.025,
+  slipperyAcceleration: 0.075,
+  jumpVelocity: -6.4,
+  diveVelocity: 5.8,
+  coyoteFrames: 7,
+  inputBufferFrames: 7,
+  contactStunFrames: 30,
+  respawnInvulnerability: 60,
+  startingLives: 3,
+};
+
+const BOMB_RULES = {
+  maxActive: 3,
+  maxBounces: 2,
+  bounceBoost: 2,
+  gravity: 0.28,
+  throwSpeedX: 2.65,
+  throwSpeedY: -3.45,
+  bounceDamping: 0.56,
+  fuseDelaySeconds: 2.5,
+  fuseSeconds: 0.8,
+  explosionRadius: 30,
+  throwCooldownFrames: 12,
+};
+
+const SCORING = {
+  chainWindowFrames: 120,
+  maxMultiplier: 8,
+  enemyBasePoints: 100,
+};
+
+const AREA_THEMES = [
+  {
+    id: 1, name: 'Cucina', rule: 'Pentole e superfici metalliche riflettono le bombe.',
+    sky: '#fff0c2', platform: '#d88b47', accent: '#ef5b5b', dark: false,
+  },
+  {
+    id: 2, name: 'Bagno', rule: 'Pavimento scivoloso: meno attrito per bombe e personaggi.',
+    sky: '#c9f2ff', platform: '#70c7e8', accent: '#ffffff', dark: false,
+  },
+  {
+    id: 3, name: 'Biblioteca', rule: 'Scaffali distruttibili crollano creando nuove linee di tiro.',
+    sky: '#ead7b7', platform: '#9b6244', accent: '#f2c14e', dark: false,
+  },
+  {
+    id: 4, name: 'Soggiorno', rule: 'Mobili che deviano o assorbono i rimbalzi.',
+    sky: '#f6d7e8', platform: '#b87ba6', accent: '#ffe08a', dark: false,
+  },
+  {
+    id: 5, name: 'Camera da letto', rule: 'Cuscini attutiscono le esplosioni; coperte nascondono i nemici.',
+    sky: '#dcd6ff', platform: '#8f86d8', accent: '#ffb3c7', dark: false,
+  },
+  {
+    id: 6, name: 'Cantina', rule: 'Visibilità ridotta; le candele sono telegrafi luminosi.',
+    sky: '#17182b', platform: '#51445f', accent: '#ffc857', dark: true,
+  },
+  {
+    id: 7, name: 'Soffitta', rule: "Assi fragili cedono dopo un'esplosione.",
+    sky: '#c9b18c', platform: '#806445', accent: '#e0c097', dark: false,
+  },
+  {
+    id: 8, name: 'Serra', rule: 'Le piante crescono dopo le esplosioni e creano ostacoli.',
+    sky: '#d8f3d0', platform: '#5d9c59', accent: '#f4a6c0', dark: false,
+  },
+  {
+    id: 9, name: 'Garage', rule: 'Nastri trasportatori e ingranaggi muovono bombe e nemici.',
+    sky: '#c7ccd4', platform: '#59616d', accent: '#ffbf47', dark: false,
+  },
+  {
+    id: 10, name: 'Sala giochi / Attico', rule: 'Interruttori modificano piattaforme e bersagli.',
+    sky: '#292344', platform: '#55477a', accent: '#66e0d4', dark: true,
+  },
+];
+
+const POWERUP_TIME = {
+  bombCapacity: 10 * 60,
+  bombCapacityShort: 8 * 60,
+  radius: 8 * 60,
+  damage: 8 * 60,
+  fuse: 10 * 60,
+  slime: 10 * 60,
+  chain: 8 * 60,
+  cooldown: 10 * 60,
+  jump: 10 * 60,
+  speed: 7 * 60,
+  immunity: 3 * 60,
+  bounce: 10 * 60,
+  shield: 8 * 60,
+  multiplier: 8 * 60,
+  mixed: 5 * 60,
+};
+
+
+// ---- game/items.js ----
+// Catalogo di 50 item: icone 7x7 uniche, effetti, durate e rarita.
+const ITEM_CATEGORIES = [
+  { id: 'generico', name: 'Power-up generico', count: 8 },
+  { id: 'bombe', name: 'Potenziamento bombe', count: 8 },
+  { id: 'salto', name: 'Salto più alto', count: 8 },
+  { id: 'velocita', name: 'Velocità', count: 8 },
+  { id: 'immunita', name: 'Immunità', count: 9 },
+  { id: 'rimbalzo', name: 'Rimbalzo bombe', count: 9 },
+];
+
+const defineItem = (id, name, category, color, accent, rarity, points, effect, icon, description) => ({
+  id, name, category, color, accent, rarity, points, effect, icon, description,
+  shape: id,
+});
+
+const ITEM_CATALOG = [
+  defineItem('cipolla', 'Cipolla', 'generico', '#b58a68', '#806048', 'comune', 10,
+    { type: 'score', points: 10 }, '...a.../..ooo../.ooooo./ooaooao/.ooooo./..ooo../...o...', 'Valore povero e comune: 10 punti.'),
+  defineItem('carota', 'Carota', 'generico', '#ef8f3c', '#4f9b45', 'comune', 50,
+    { type: 'score', points: 50 }, '..a.a../.aaa.a./..ooo../..ooo../...o.../...o.../....o..', 'Carota naturale: 50 punti.'),
+  defineItem('mela', 'Mela', 'generico', '#d94b4b', '#6fa84f', 'comune', 100,
+    { type: 'score', points: 100 }, '...a.../..ooo../.ooooo./ooowooo/.ooooo./..ooo../...o...', 'Mela naturale: 100 punti.'),
+  defineItem('diamante', 'Diamante', 'generico', '#67e8f9', '#ffffff', 'prezioso', 1000,
+    { type: 'score', points: 1000 }, '...o.../..ooo../.ooooo./ooooooo/.ooooo./..ooo../...o...', 'Raro e prezioso: 1000 punti, scintilla senza alone pulsante.'),
+  defineItem('scudo', 'Scudo', 'generico', '#4f8cff', '#b9e6ff', 'powerup', 25,
+    { type: 'shield', duration: POWERUP_TIME.shield }, 'ooooooo/ooooooo/.ooooo./.ooooo./..ooo../...o.../.......', 'Assorbe un colpo per 8 secondi.'),
+  defineItem('stella', 'Stella', 'generico', '#ffd34d', '#fff3b0', 'powerup', 25,
+    { type: 'multiplier', duration: POWERUP_TIME.multiplier }, '...o.../...o.../ooooooo/.ooooo./..ooo../.oo.oo./o.....o', 'Punteggio doppio per 8 secondi.'),
+  defineItem('farfalla', 'Farfalla', 'generico', '#e56bd8', '#ffe1fb', 'powerup', 25,
+    { type: 'mixed', duration: POWERUP_TIME.mixed, points: 250 }, 'o.....o/oo...oo/.ooooo./..ooo../.ooooo./oo...oo/o.....o', 'Effetto misto: 250 punti e breve scudo.'),
+  defineItem('orologio', 'Orologio', 'generico', '#f2b84b', '#fff0b3', 'powerup', 25,
+    { type: 'mixed', duration: POWERUP_TIME.mixed, points: 500 }, '..ooo../.o...o./o..a..o/o..a..o/o.aaa.o/o.....o/..ooo..', 'Bonus misto: 500 punti e immunità breve.'),
+
+  defineItem('bombaPlus', 'Bomba +1', 'bombe', '#3d4655', '#ffcf56', 'powerup', 50,
+    { type: 'bombCapacity', amount: 1, duration: POWERUP_TIME.bombCapacity }, '...a.../...a.../.ooooo./ooaooao/.ooooo./..ooo../...d...', 'Una bomba attiva aggiuntiva per 10 secondi.'),
+  defineItem('bombaDoppia', 'Doppia bomba', 'bombe', '#454f63', '#ff9f43', 'powerup', 50,
+    { type: 'bombCapacity', amount: 1, duration: POWERUP_TIME.bombCapacityShort }, 'oo...oo/ooo.ooo/.ooooo./..ooo../.ooooo./ooo.ooo/oo...oo', 'Bomba attiva aggiuntiva per 8 secondi.'),
+  defineItem('esplosioneMega', 'Esplosione mega', 'bombe', '#ff6b35', '#ffe66d', 'powerup', 50,
+    { type: 'radius', amount: 0.25, duration: POWERUP_TIME.radius }, 'o..o..o/.o.o.o./..ooo../ooooooo/..ooo../.o.o.o./o..o..o', 'Raggio esplosione +25% per 8 secondi.'),
+  defineItem('bombaGrezza', 'Bomba grezza', 'bombe', '#5b4636', '#ff8c42', 'powerup', 50,
+    { type: 'damage', amount: 1, duration: POWERUP_TIME.damage }, 'o.o.o.o/.ooooo./ooooooo/.ooooo./ooooooo/.ooooo./o.o.o.o', 'Un danno esplosivo aggiuntivo per 8 secondi.'),
+  defineItem('micciaLenta', 'Miccia lenta', 'bombe', '#8d6e63', '#ffd54f', 'powerup', 50,
+    { type: 'fuse', amount: 0.5, duration: POWERUP_TIME.fuse }, 'ooooooo/.ooooo./..ooo../...o.../..ooo../.ooooo./ooooooo', 'Miccia più lunga di mezzo secondo per 10 secondi.'),
+  defineItem('bombaSlime', 'Slime rapido', 'bombe', '#65a30d', '#d9f99d', 'powerup', 50,
+    { type: 'slime', amount: 0.5, duration: POWERUP_TIME.slime }, '......./..ooo../.ooooo./ooooooo/ooaooao/.ooooo./..ooo..', 'Colpire lo slime accelera di più la miccia per 10 secondi.'),
+  defineItem('bombaChain', 'Bomba a catena', 'bombe', '#7c3aed', '#f0abfc', 'powerup', 50,
+    { type: 'chain', amount: 1, duration: POWERUP_TIME.chain }, 'oo...oo/o.o.o.o/.ooooo./..o.o../.ooooo./o.o.o.o/oo...oo', 'Le esplosioni innescano altre bombe per 8 secondi.'),
+  defineItem('bombaRapida', 'Ricarica rapida', 'bombe', '#0ea5e9', '#bae6fd', 'powerup', 50,
+    { type: 'cooldown', amount: 0.5, duration: POWERUP_TIME.cooldown }, '...oo../..oo.../.ooooo./ooooooo/...ooo./..oo.../.oo....', 'Lancia più velocemente le bombe per 10 secondi.'),
+
+  defineItem('saltoAlto', 'Salto alto', 'salto', '#22c55e', '#dcfce7', 'powerup', 50,
+    { type: 'jump', amount: 0.25, duration: POWERUP_TIME.jump }, '...o.../..ooo../.ooooo./ooooooo/...o.../...o.../...o...', 'Salto +25% per 10 secondi.'),
+  defineItem('saltoLunga', 'Salto lungo', 'salto', '#16a34a', '#bbf7d0', 'powerup', 50,
+    { type: 'jump', amount: 0.25, duration: POWERUP_TIME.jump }, '......./...o.../ooooooo/.ooooo./ooooooo/...o.../.......', 'Salto +25% per 10 secondi.'),
+  defineItem('saltoFeather', 'Piuma', 'salto', '#84cc16', '#f7fee7', 'powerup', 50,
+    { type: 'jump', amount: 0.25, duration: POWERUP_TIME.jump }, '.....oo/....ooo/...ooo./..ooo../.ooo.../ooo..../o......', 'Salto +25% per 10 secondi.'),
+  defineItem('saltoGomma', 'Gomma', 'salto', '#65a30d', '#ecfccb', 'powerup', 50,
+    { type: 'jump', amount: 0.25, duration: POWERUP_TIME.jump }, '..ooo../.o...o./..ooo../.o...o./..ooo../.o...o./..ooo..', 'Salto +25% per 10 secondi.'),
+  defineItem('saltoStivale', 'Stivale', 'salto', '#4d7c0f', '#d9f99d', 'powerup', 50,
+    { type: 'jump', amount: 0.25, duration: POWERUP_TIME.jump }, '..ooo../..ooo../..ooo../..oooo./.ooooo./ooooooo/.......', 'Salto +25% per 10 secondi.'),
+  defineItem('saltoAli', 'Ali', 'salto', '#a3e635', '#f7fee7', 'powerup', 50,
+    { type: 'jump', amount: 0.25, duration: POWERUP_TIME.jump }, 'o.....o/oo...oo/ooooooo/.ooooo./..ooo../...o.../...o...', 'Salto +25% per 10 secondi.'),
+  defineItem('saltoCometa', 'Cometa', 'salto', '#65a30d', '#fef08a', 'powerup', 50,
+    { type: 'jump', amount: 0.25, duration: POWERUP_TIME.jump }, '....oo./...ooo./..ooo../.ooo.../ooo..../oo...../o......', 'Salto +25% per 10 secondi.'),
+  defineItem('saltoRazzo', 'Razzo', 'salto', '#3f6212', '#ecfccb', 'powerup', 50,
+    { type: 'jump', amount: 0.25, duration: POWERUP_TIME.jump }, '...o.../..ooo../..ooo../.ooooo./.o.o.o./..o.o../.o...o.', 'Salto +25% per 10 secondi.'),
+
+  defineItem('velocita', 'Velocità', 'velocita', '#06b6d4', '#cffafe', 'powerup', 50,
+    { type: 'speed', amount: 0.5, duration: POWERUP_TIME.speed }, '......./..ooo../.ooooo./ooooooo/ooooooo/.oo.oo./o.....o', 'Nemici al 50% per 7 secondi; scia solo estetica.'),
+  defineItem('gheppio', 'Gheppio', 'velocita', '#0891b2', '#a5f3fc', 'powerup', 50,
+    { type: 'speed', amount: 0.5, duration: POWERUP_TIME.speed }, '...oo../..oooo./.oooooo/ooooooo/.oo.oo./..o.o../.o...o.', 'Nemici al 50% per 7 secondi.'),
+  defineItem('freccia', 'Freccia', 'velocita', '#0e7490', '#67e8f9', 'powerup', 50,
+    { type: 'speed', amount: 0.5, duration: POWERUP_TIME.speed }, '...o.../....oo./ooooooo/....ooo/ooooooo/....oo./...o...', 'Nemici al 50% per 7 secondi.'),
+  defineItem('lepre', 'Lepre', 'velocita', '#155e75', '#cffafe', 'powerup', 50,
+    { type: 'speed', amount: 0.5, duration: POWERUP_TIME.speed }, '..o..o./.ooo.oo/.oooooo/ooooooo/.ooooo./..o.o../.o...o.', 'Nemici al 50% per 7 secondi.'),
+  defineItem('vulcano', 'Vulcano', 'velocita', '#c2410c', '#fdba74', 'powerup', 50,
+    { type: 'speed', amount: 0.5, duration: POWERUP_TIME.speed }, '...o.../..ooo../.ooooo./ooooooo/oaaooao/ooooooo/.......', 'Nemici al 50% per 7 secondi.'),
+  defineItem('giocattolo', 'Giocattolo a molla', 'velocita', '#0369a1', '#e0f2fe', 'powerup', 50,
+    { type: 'speed', amount: 0.5, duration: POWERUP_TIME.speed }, '...o.../..ooo../.o.o.o./..ooo../.o.o.o./..ooo../...o...', 'Nemici al 50% per 7 secondi.'),
+  defineItem('fulmine', 'Fulmine', 'velocita', '#0891b2', '#fef08a', 'powerup', 50,
+    { type: 'speed', amount: 0.5, duration: POWERUP_TIME.speed }, '....oo./...oo../..oo.../.ooooo./...oo../..oo.../.oo....', 'Nemici al 50% per 7 secondi.'),
+  defineItem('cometaVelocita', 'Cometa veloce', 'velocita', '#164e63', '#a5f3fc', 'powerup', 50,
+    { type: 'speed', amount: 0.5, duration: POWERUP_TIME.speed }, '.....oo/....ooo/...ooo./..ooo../.ooo.../ooo..../oo.....', 'Nemici al 50% per 7 secondi.'),
+
+  defineItem('immunita', 'Immunità', 'immunita', '#8b5cf6', '#ede9fe', 'powerup', 75,
+    { type: 'immunity', duration: POWERUP_TIME.immunity }, '...o.../...o.../.ooooo./ooaooao/.ooooo./...o.../...o...', 'Immunità a tutti i danni per 3 secondi.'),
+  defineItem('bolla', 'Bolla', 'immunita', '#7c3aed', '#f3e8ff', 'powerup', 75,
+    { type: 'immunity', duration: POWERUP_TIME.immunity }, '..ooo../.ooooo./ooowooo/ooowooo/ooooooo/.ooooo./..ooo..', 'Immunità totale per 3 secondi.'),
+  defineItem('guscio', 'Guscio', 'immunita', '#6d28d9', '#ddd6fe', 'powerup', 75,
+    { type: 'immunity', duration: POWERUP_TIME.immunity }, '..ooo../.ooooo./ooooooo/oaoaoao/ooooooo/.ooooo./..ooo..', 'Immunità totale per 3 secondi.'),
+  defineItem('scudoTotal', 'Scudo totale', 'immunita', '#5b21b6', '#f5f3ff', 'powerup', 75,
+    { type: 'immunity', duration: POWERUP_TIME.immunity }, 'ooooooo/ooooooo/ooooooo/.ooooo./..ooo../...o.../.......', 'Immunità totale per 3 secondi.'),
+  defineItem('crisalide', 'Crisalide', 'immunita', '#7e22ce', '#fae8ff', 'powerup', 75,
+    { type: 'immunity', duration: POWERUP_TIME.immunity }, '...o.../..ooo../.ooooo./.ooooo./.ooooo./..ooo../...o...', 'Immunità totale per 3 secondi.'),
+  defineItem('fortezza', 'Fortezza', 'immunita', '#4c1d95', '#ede9fe', 'powerup', 75,
+    { type: 'immunity', duration: POWERUP_TIME.immunity }, 'o.o.o.o/ooooooo/ooooooo/ooooooo/.ooooo./.ooooo./.......', 'Immunità totale per 3 secondi.'),
+  defineItem('amuleto', 'Amuleto', 'immunita', '#9333ea', '#f3e8ff', 'powerup', 75,
+    { type: 'immunity', duration: POWERUP_TIME.immunity }, '...o.../..o.o../.o...o./o.....o/.o...o./..o.o../...o...', 'Immunità totale per 3 secondi.'),
+  defineItem('cuore', 'Cuore', 'immunita', '#a21caf', '#fce7f3', 'powerup', 75,
+    { type: 'immunity', duration: POWERUP_TIME.immunity }, '.oo.oo./ooooooo/ooooooo/.ooooo./..ooo../...o.../.......', 'Immunità totale per 3 secondi.'),
+  defineItem('casco', 'Casco', 'immunita', '#6b21a8', '#f3e8ff', 'powerup', 75,
+    { type: 'immunity', duration: POWERUP_TIME.immunity }, '..ooo../.ooooo./ooooooo/ooooooo/o.o.o.o/......./.......', 'Immunità totale per 3 secondi.'),
+
+  defineItem('rimbalzo', 'Rimbalzo +2', 'rimbalzo', '#f59e0b', '#fff7ed', 'powerup', 75,
+    { type: 'bounce', amount: 2, duration: POWERUP_TIME.bounce }, '...o.../..ooo../.ooooo./ooooooo/...o.../..ooo../...o...', 'Rimbalzi bomba da 2 a 4 per 10 secondi.'),
+  defineItem('pallina', 'Pallina', 'rimbalzo', '#d97706', '#fef3c7', 'powerup', 75,
+    { type: 'bounce', amount: 2, duration: POWERUP_TIME.bounce }, '..ooo../.ooooo./ooooooo/ooooooo/ooooooo/.ooooo./..ooo..', 'Rimbalzi bomba +2 per 10 secondi.'),
+  defineItem('molla', 'Molla', 'rimbalzo', '#b45309', '#ffedd5', 'powerup', 75,
+    { type: 'bounce', amount: 2, duration: POWERUP_TIME.bounce }, '...oo../..oo.../.oo..../..oo.../.oo..../..oo.../...oo..', 'Rimbalzi bomba +2 per 10 secondi.'),
+  defineItem('pallone', 'Pallone', 'rimbalzo', '#ea580c', '#ffedd5', 'powerup', 75,
+    { type: 'bounce', amount: 2, duration: POWERUP_TIME.bounce }, '..ooo../.ooooo./ooooooo/ooooooo/.ooooo./...o.../...a...', 'Rimbalzi bomba +2 per 10 secondi.'),
+  defineItem('tennis', 'Tennis', 'rimbalzo', '#ca8a04', '#fef9c3', 'powerup', 75,
+    { type: 'bounce', amount: 2, duration: POWERUP_TIME.bounce }, '.ooooo./ooaooao/ooooooo/ooaooao/ooooooo/ooaooao/.ooooo.', 'Rimbalzi bomba +2 per 10 secondi.'),
+  defineItem('trampolino', 'Trampolino', 'rimbalzo', '#c2410c', '#ffedd5', 'powerup', 75,
+    { type: 'bounce', amount: 2, duration: POWERUP_TIME.bounce }, 'ooooooo/o.o.o.o/.ooooo./..ooo../...o.../..ooo../.oo.oo.', 'Rimbalzi bomba +2 per 10 secondi.'),
+  defineItem('gommaBallo', 'Gomma ballo', 'rimbalzo', '#9a3412', '#ffedD5', 'powerup', 75,
+    { type: 'bounce', amount: 2, duration: POWERUP_TIME.bounce }, '...oo../..oooo./.oooooo/ooooooo/.oooooo/..oooo./...oo..', 'Rimbalzi bomba +2 per 10 secondi.'),
+  defineItem('pallavolo', 'Pallavolo', 'rimbalzo', '#a16207', '#fef08a', 'powerup', 75,
+    { type: 'bounce', amount: 2, duration: POWERUP_TIME.bounce }, '..ooo../.ooaoo./ooaooao/.ooaoo./ooaooao/.ooaoo./..ooo..', 'Rimbalzi bomba +2 per 10 secondi.'),
+  defineItem('bombaelastica', 'Bomba elastica', 'rimbalzo', '#7c2d12', '#fed7aa', 'powerup', 75,
+    { type: 'bounce', amount: 2, duration: POWERUP_TIME.bounce }, '..o.oo./.oooooo/ooooooo/.oooooo/..oooo./.oo.oo./o.....o', 'Rimbalzi bomba +2 per 10 secondi.'),
+];
+
+const getItemById = (id) => ITEM_CATALOG.find((item) => item.id === id);
+
+const getItemsByCategory = (category) => ITEM_CATALOG.filter((item) => item.category === category);
+
+const getItemDropTable = () => ITEM_CATALOG.filter((item) => item.rarity !== 'prezioso').map((item) => item.id);
+
+
+// ---- game/enemies.js ----
+// 7 specie x 3 tier: comportamento, attacco, corazza e drop.
+const ENEMY_SPECIES = [
+  { id: 'nematodi', name: 'Nematodi', behavior: 'Strisciano, si seppelliscono o sparano fango velenoso.' },
+  { id: 'acari', name: 'Acari', behavior: 'Saltano, corrono e cambiano visibilità a intermittenza.' },
+  { id: 'ragni', name: 'Ragni', behavior: 'Scendono dai fili, colpiscono a distanza o lanciano ragnatele.' },
+  { id: 'collemboli', name: 'Collemboli', behavior: 'Saltano in alto, con varianti più rapide e tossiche.' },
+  { id: 'larve', name: 'Larve di insetti', behavior: 'Strisciano, si corazzano o volano sparando acido.' },
+  { id: 'protozoi', name: 'Protozoi (amebe)', behavior: 'Si muovono verso il giocatore; la T3 si divide e rilascia veleno.' },
+  { id: 'funghi', name: 'Funghi predatori', behavior: 'Restano fermi, sparano spore e alla T3 rilasciano spore venefiche.' },
+];
+
+const defineEnemy = (id, species, tier, name, hp, speed, behavior, attack, color, accent, drop, extra = {}) => ({
+  id,
+  species,
+  tier,
+  name,
+  hp,
+  speed,
+  behavior,
+  attack,
+  color,
+  accent,
+  drop,
+  armor: 0,
+  phased: false,
+  flying: false,
+  stationary: false,
+  splitOnDeath: false,
+  poisonOnDeath: false,
+  points: 100 * tier,
+  ...extra,
+});
+
+const ENEMY_TYPES = [
+  defineEnemy('nematode_t1', 'nematodi', 1, 'Nematode comune', 1, 0.45, 'patrol', 'none', '#d9a066', '#7c4a21', 'cipolla'),
+  defineEnemy('nematode_t2', 'nematodi', 2, 'Nematode seppellitore', 2, 0.55, 'burrow', 'none', '#c98b4b', '#5f3517', 'carota', { armor: 0 }),
+  defineEnemy('nematode_t3', 'nematodi', 3, 'Nematode velenoso', 3, 0.7, 'patrol', 'poisonSpit', '#a16207', '#422006', 'mela', { armor: 1 }),
+
+  defineEnemy('acaro_t1', 'acari', 1, 'Acaro saltatore', 1, 0.7, 'hop', 'none', '#f59e0b', '#7c2d12', 'bombaPlus'),
+  defineEnemy('acaro_t2', 'acari', 2, 'Acaro veloce', 2, 1.0, 'fastHop', 'none', '#ea580c', '#431407', 'esplosioneMega'),
+  defineEnemy('acaro_t3', 'acari', 3, 'Acaro fantasma', 2, 1.1, 'phaseHop', 'none', '#c2410c', '#ffedd5', 'immunita', { phased: true }),
+
+  defineEnemy('ragno_t1', 'ragni', 1, 'Ragno errante', 1, 0.5, 'spiderDrop', 'none', '#57534e', '#d6d3d1', 'saltoAlto'),
+  defineEnemy('ragno_t2', 'ragni', 2, 'Ragno tessitore', 2, 0.55, 'webShot', 'web', '#44403c', '#f5f5f4', 'velocita'),
+  defineEnemy('ragno_t3', 'ragni', 3, 'Ragno armato', 4, 0.8, 'webVolley', 'webVolley', '#292524', '#fafaf9', 'rimbalzo', { armor: 2 }),
+
+  defineEnemy('collembolo_t1', 'collemboli', 1, 'Collembolo', 1, 0.6, 'hop', 'none', '#84cc16', '#3f6212', 'saltoFeather'),
+  defineEnemy('collembolo_t2', 'collemboli', 2, 'Collembolo molleggiante', 2, 0.8, 'powerHop', 'none', '#65a30d', '#1a2e05', 'saltoGomma'),
+  defineEnemy('collembolo_t3', 'collemboli', 3, 'Collembolo tossico', 3, 0.9, 'toxicHop', 'poisonTrail', '#4d7c0f', '#bef264', 'immunita', { armor: 1, poisonOnDeath: true }),
+
+  defineEnemy('larva_t1', 'larve', 1, 'Larva comune', 1, 0.35, 'crawl', 'none', '#fbbf24', '#92400e', 'carota'),
+  defineEnemy('larva_t2', 'larve', 2, 'Larva corazzata', 3, 0.5, 'armoredCrawl', 'none', '#d97706', '#451a03', 'bombaGrezza', { armor: 1 }),
+  defineEnemy('larva_t3', 'larve', 3, 'Larva alata', 2, 0.75, 'flyShot', 'acid', '#f59e0b', '#fff7ed', 'velocita', { flying: true }),
+
+  defineEnemy('protozo_t1', 'protozoi', 1, 'Ameba', 1, 0.3, 'ooze', 'none', '#38bdf8', '#0c4a6e', 'bolla'),
+  defineEnemy('protozo_t2', 'protozoi', 2, 'Ameba grande', 2, 0.45, 'bigOoze', 'none', '#0284c7', '#e0f2fe', 'guscio'),
+  defineEnemy('protozo_t3', 'protozoi', 3, 'Ameba divisione', 2, 0.5, 'splitPoison', 'poisonCloud', '#7c3aed', '#f3e8ff', 'crisalide', { splitOnDeath: true, poisonOnDeath: true }),
+
+  defineEnemy('fungo_t1', 'funghi', 1, 'Fungo predatore', 2, 0, 'ambush', 'none', '#e11d48', '#ffe4e6', 'farfalla', { stationary: true }),
+  defineEnemy('fungo_t2', 'funghi', 2, 'Fungo sparaspore', 2, 0, 'sporeShot', 'spore', '#be123c', '#fff1f2', 'scudoTotal', { stationary: true }),
+  defineEnemy('fungo_t3', 'funghi', 3, 'Fungo venefico', 4, 0, 'venomSpores', 'sporeVolley', '#9f1239', '#fecdd3', 'fortezza', { stationary: true, armor: 2, poisonOnDeath: true }),
+];
+
+const getEnemyType = (id) => ENEMY_TYPES.find((enemy) => enemy.id === id);
+
+const getEnemyTypesBySpecies = (species) => ENEMY_TYPES.filter((enemy) => enemy.species === species);
+
+const getSurvivalEnemyOrder = () => ENEMY_TYPES.map((enemy) => enemy.id);
+
+
+// ---- game/level-schema.js ----
+// Schema dei stage disegnati a mano; nessun generatore procedurale.
+const levelPlatform = (x, y, w, h, options = {}) => ({
+  x, y, w, h, oneWay: true, ...options,
+});
+
+const levelGround = (options = {}) => levelPlatform(0, 200, LEVEL_WIDTH, 24, {
+  oneWay: false, ...options,
+});
+
+const levelEnemy = (type, x, feetY) => ({ type, x, feetY });
+
+const defineLevel = (id, area, name, platforms, enemies, hidden, gimmickDominante, winCondition = 'eliminazione', targetTime = null, extras = {}) => ({
+  id,
+  area,
+  name,
+  width: LEVEL_WIDTH,
+  height: 224,
+  platforms,
+  enemies,
+  hidden,
+  gimmickDominante,
+  winCondition,
+  targetTime,
+  spawn: { x: 24, y: 176 },
+  exit: { x: 516, y: 176, w: 20, h: 24 },
+  traps: [],
+  airless: [],
+  candles: [],
+  blankets: [],
+  plantSpots: [],
+  gears: [],
+  switches: [],
+  ...extras,
+});
+
+const getLevelLayoutKey = (level) => JSON.stringify(level.platforms.map((platform) => [
+  platform.x, platform.y, platform.w, platform.h, platform.metal, platform.slippery,
+  platform.breakable, platform.bouncy, platform.absorb, platform.pillow, platform.fragile,
+  platform.conveyor, platform.group, platform.inactive,
+]));
+
+
+// ---- game/levels-a.js ----
+const LEVELS_A = [
+  defineLevel(1, 1, 'Pentola rimbalzante', [
+    levelGround(), levelPlatform(48, 160, 72, 10, { metal: true }), levelPlatform(196, 120, 64, 10, { metal: true }), levelPlatform(356, 160, 80, 10, { metal: true }),
+  ], [levelEnemy('nematode_t1', 140, 200), levelEnemy('acaro_t1', 238, 120)], { item: 'cipolla', x: 84, y: 144 }, 'Metallo e rimbalzi a zigzag', 'eliminazione', null, { secondary: 'Pentole metalliche' }),
+  defineLevel(2, 1, 'Cucchiaio volatile', [
+    levelGround(), levelPlatform(72, 152, 56, 10, { metal: true }), levelPlatform(224, 184, 72, 10, { metal: true }), levelPlatform(392, 128, 64, 10, { metal: true }),
+  ], [levelEnemy('nematode_t1', 110, 152), levelEnemy('acaro_t2', 260, 184)], { item: 'carota', x: 424, y: 112 }, 'Cucchiai metallici e salti alti', 'eliminazione', null, { secondary: 'Superfici riflettenti' }),
+  defineLevel(3, 1, 'Forno a velo', [
+    levelGround(), levelPlatform(32, 176, 88, 10, { metal: true }), levelPlatform(176, 136, 72, 10, { metal: true }), levelPlatform(344, 96, 72, 10, { metal: true }), levelPlatform(452, 160, 64, 10, { metal: true }),
+  ], [levelEnemy('nematode_t2', 210, 136), levelEnemy('acaro_t1', 380, 96)], { item: 'mela', x: 380, y: 80 }, 'Forno metallico e seppellitore', 'eliminazione', null, { secondary: 'Riflessi del forno' }),
+  defineLevel(4, 1, 'Frullatore furioso', [
+    levelGround(), levelPlatform(96, 160, 64, 10, { metal: true }), levelPlatform(248, 112, 64, 10, { metal: true }), levelPlatform(400, 160, 72, 10, { metal: true }),
+  ], [levelEnemy('nematode_t3', 280, 112), levelEnemy('acaro_t1', 128, 160)], { item: 'diamante', x: 280, y: 96 }, 'Diamante nascosto tra i rimbalzi', 'eliminazione', null, { secondary: 'Lamette metalliche' }),
+  defineLevel(5, 1, 'Piatto volante', [
+    levelGround(), levelPlatform(56, 184, 80, 10, { metal: true }), levelPlatform(208, 144, 64, 10, { metal: true }), levelPlatform(360, 104, 80, 10, { metal: true }),
+  ], [levelEnemy('acaro_t2', 240, 144), levelEnemy('nematode_t2', 392, 104)], { item: 'scudo', x: 96, y: 168 }, 'Raccogli lo scudo sul piatto', 'raccolta', null, { secondary: 'Piatti riflettenti' }),
+  defineLevel(6, 1, 'Dispensa dei rimbalzi', [
+    levelGround(), levelPlatform(40, 144, 64, 10, { metal: true }), levelPlatform(184, 184, 72, 10, { metal: true }), levelPlatform(336, 136, 64, 10, { metal: true }), levelPlatform(464, 184, 56, 10, { metal: true }),
+  ], [levelEnemy('acaro_t3', 216, 184), levelEnemy('nematode_t1', 368, 136)], { item: 'stella', x: 72, y: 128 }, 'Acaro fantasma e stella nascosti', 'eliminazione', null, { secondary: 'Barattoli metallici' }),
+  defineLevel(7, 1, 'Frigo freddo', [
+    levelGround(), levelPlatform(88, 168, 72, 10, { metal: true }), levelPlatform(240, 120, 72, 10, { metal: true }), levelPlatform(392, 168, 72, 10, { metal: true }),
+  ], [levelEnemy('nematode_t2', 272, 120), levelEnemy('acaro_t3', 424, 168)], { item: 'farfalla', x: 124, y: 152 }, 'Sopravvivi alle bombe fredde', 'sopravvivenza', 18 * 60, { secondary: 'Griglia metallica' }),
+  defineLevel(8, 1, 'Fornello esplosivo', [
+    levelGround(), levelPlatform(32, 152, 72, 10, { metal: true }), levelPlatform(184, 184, 64, 10, { metal: true }), levelPlatform(320, 136, 72, 10, { metal: true }), levelPlatform(456, 184, 64, 10, { metal: true }),
+  ], [levelEnemy('nematode_t3', 352, 136), levelEnemy('acaro_t2', 216, 184)], { item: 'orologio', x: 68, y: 136 }, 'Fornello e nemesi velenosa', 'eliminazione', null, { secondary: 'Brumi metallici' }),
+  defineLevel(9, 1, 'Insalata mista', [
+    levelGround(), levelPlatform(72, 176, 64, 10, { metal: true }), levelPlatform(216, 128, 72, 10, { metal: true }), levelPlatform(368, 176, 64, 10, { metal: true }), levelPlatform(472, 120, 56, 10, { metal: true }),
+  ], [levelEnemy('nematode_t1', 248, 128), levelEnemy('acaro_t3', 400, 176), levelEnemy('nematode_t2', 500, 120)], { item: 'bombaPlus', x: 104, y: 160 }, 'Tre nemici e tre rimbalzi', 'eliminazione', null, { secondary: 'Ciotole metalliche' }),
+  defineLevel(10, 1, 'Banchetto della cucina', [
+    levelGround(), levelPlatform(48, 160, 80, 10, { metal: true }), levelPlatform(200, 104, 72, 10, { metal: true }), levelPlatform(352, 160, 80, 10, { metal: true }), levelPlatform(464, 104, 64, 10, { metal: true }),
+  ], [levelEnemy('nematode_t3', 232, 104), levelEnemy('acaro_t3', 384, 160), levelEnemy('nematode_t2', 496, 104)], { item: 'bombaDoppia', x: 80, y: 144 }, 'Raccogli la doppia bomba', 'raccolta', null, { secondary: 'Banchetto metallico' }),
+
+  defineLevel(11, 2, 'Doccia scivolosa', [
+    levelGround({ slippery: true }), levelPlatform(64, 160, 72, 10, { slippery: true }), levelPlatform(224, 120, 64, 10, { slippery: true }), levelPlatform(384, 160, 72, 10, { slippery: true }),
+  ], [levelEnemy('acaro_t1', 104, 160), levelEnemy('collembolo_t1', 256, 120)], { item: 'esplosioneMega', x: 420, y: 144 }, 'Pavimento scivoloso e salti', 'eliminazione', null, { secondary: 'Piastrelle bagnate' }),
+  defineLevel(12, 2, 'Sapone volante', [
+    levelGround({ slippery: true }), levelPlatform(40, 184, 64, 10, { slippery: true }), levelPlatform(184, 144, 72, 10, { slippery: true }), levelPlatform(344, 184, 64, 10, { slippery: true }), levelPlatform(464, 128, 64, 10, { slippery: true }),
+  ], [levelEnemy('collembolo_t2', 216, 144), levelEnemy('acaro_t2', 496, 128)], { item: 'bombaGrezza', x: 72, y: 168 }, 'Sapone e collembolo molleggiante', 'eliminazione', null, { secondary: 'Sapone scivoloso' }),
+  defineLevel(13, 2, 'Specchio rotto', [
+    levelGround({ slippery: true }), levelPlatform(96, 152, 64, 10, { slippery: true }), levelPlatform(248, 184, 72, 10, { slippery: true }), levelPlatform(400, 136, 72, 10, { slippery: true }),
+  ], [levelEnemy('collembolo_t3', 280, 184), levelEnemy('acaro_t1', 128, 152)], { item: 'micciaLenta', x: 432, y: 120 }, 'Collembolo tossico sulla piastrella', 'eliminazione', null, { secondary: 'Riflessi dello specchio' }),
+  defineLevel(14, 2, 'Vasca da bagno', [
+    levelGround({ slippery: true }), levelPlatform(48, 168, 80, 10, { slippery: true }), levelPlatform(208, 112, 72, 10, { slippery: true }), levelPlatform(368, 168, 80, 10, { slippery: true }),
+  ], [levelEnemy('acaro_t2', 240, 112), levelEnemy('collembolo_t2', 400, 168)], { item: 'bombaSlime', x: 88, y: 152 }, 'Sopravvivi allo scivolio', 'sopravvivenza', 20 * 60, { secondary: 'Acqua della vasca' }),
+  defineLevel(15, 2, 'Asciugamano scivoloso', [
+    levelGround({ slippery: true }), levelPlatform(72, 184, 72, 10, { slippery: true }), levelPlatform(224, 136, 64, 10, { slippery: true }), levelPlatform(376, 184, 72, 10, { slippery: true }), levelPlatform(480, 136, 56, 10, { slippery: true }),
+  ], [levelEnemy('collembolo_t1', 256, 136), levelEnemy('acaro_t3', 512, 136)], { item: 'bombaChain', x: 408, y: 168 }, 'Raccogli la bomba a catena', 'raccolta', null, { secondary: 'Tessuto bagnato' }),
+  defineLevel(16, 2, 'Schiuma furiosa', [
+    levelGround({ slippery: true }), levelPlatform(32, 144, 64, 10, { slippery: true }), levelPlatform(176, 184, 72, 10, { slippery: true }), levelPlatform(328, 136, 72, 10, { slippery: true }), levelPlatform(464, 184, 64, 10, { slippery: true }),
+  ], [levelEnemy('ragno_t1', 208, 184), levelEnemy('collembolo_t3', 360, 136)], { item: 'bombaRapida', x: 64, y: 128 }, 'Ragno e schiuma tossica', 'eliminazione', null, { secondary: 'Schiuma scivolosa' }),
+  defineLevel(17, 2, 'Bidè rimbalzante', [
+    levelGround({ slippery: true }), levelPlatform(88, 176, 64, 10, { slippery: true }), levelPlatform(240, 128, 72, 10, { slippery: true }), levelPlatform(392, 176, 64, 10, { slippery: true }),
+  ], [levelEnemy('ragno_t2', 272, 128), levelEnemy('collembolo_t2', 424, 176)], { item: 'saltoAlto', x: 120, y: 160 }, 'Ragno tessitore sullo scivolo', 'eliminazione', null, { secondary: 'Ceramica scivolosa' }),
+  defineLevel(18, 2, 'Piastrella scivolosa', [
+    levelGround({ slippery: true }), levelPlatform(40, 152, 72, 10, { slippery: true }), levelPlatform(192, 184, 64, 10, { slippery: true }), levelPlatform(336, 136, 72, 10, { slippery: true }), levelPlatform(472, 184, 56, 10, { slippery: true }),
+  ], [levelEnemy('ragno_t3', 368, 136), levelEnemy('collembolo_t3', 224, 184)], { item: 'saltoLunga', x: 76, y: 136 }, 'Ragno armato e collembolo tossico', 'eliminazione', null, { secondary: 'Piastrelle bagnate' }),
+  defineLevel(19, 2, 'Doccia a pioggia', [
+    levelGround({ slippery: true }), levelPlatform(64, 184, 64, 10, { slippery: true }), levelPlatform(216, 136, 72, 10, { slippery: true }), levelPlatform(368, 184, 64, 10, { slippery: true }), levelPlatform(480, 120, 56, 10, { slippery: true }),
+  ], [levelEnemy('acaro_t3', 248, 136), levelEnemy('collembolo_t2', 400, 184), levelEnemy('ragno_t1', 508, 120)], { item: 'saltoFeather', x: 96, y: 168 }, 'Tre nemici sotto la doccia', 'eliminazione', null, { secondary: 'Gocce scivolose' }),
+  defineLevel(20, 2, 'Grande bagno', [
+    levelGround({ slippery: true }), levelPlatform(48, 160, 80, 10, { slippery: true }), levelPlatform(200, 104, 72, 10, { slippery: true }), levelPlatform(352, 160, 80, 10, { slippery: true }), levelPlatform(464, 104, 64, 10, { slippery: true }),
+  ], [levelEnemy('ragno_t3', 232, 104), levelEnemy('collembolo_t3', 384, 160), levelEnemy('ragno_t2', 496, 104)], { item: 'saltoGomma', x: 80, y: 144 }, 'Raccogli la gomma del bagno', 'raccolta', null, { secondary: 'Grande pavimento scivoloso' }),
+
+  defineLevel(21, 3, 'Scaffale crollante', [
+    levelGround(), levelPlatform(56, 160, 80, 12, { breakable: true, hp: 2 }), levelPlatform(216, 120, 72, 12, { breakable: true, hp: 2 }), levelPlatform(376, 160, 80, 12, { breakable: true, hp: 2 }),
+  ], [levelEnemy('larva_t1', 248, 120), levelEnemy('ragno_t1', 416, 160)], { item: 'saltoStivale', x: 96, y: 144 }, 'Scaffali che crollano', 'eliminazione', null, { secondary: 'Libri fragili' }),
+  defineLevel(22, 3, 'Libro esplosivo', [
+    levelGround(), levelPlatform(40, 184, 64, 12, { breakable: true, hp: 2 }), levelPlatform(184, 144, 72, 12, { breakable: true, hp: 2 }), levelPlatform(344, 184, 64, 12, { breakable: true, hp: 2 }), levelPlatform(464, 128, 64, 12, { breakable: true, hp: 2 }),
+  ], [levelEnemy('larva_t2', 216, 144), levelEnemy('ragno_t2', 496, 128)], { item: 'saltoAli', x: 72, y: 168 }, 'Larva corazzata tra gli scaffali', 'eliminazione', null, { secondary: 'Pagine distruttibili' }),
+  defineLevel(23, 3, 'Polvere di pagina', [
+    levelGround(), levelPlatform(96, 152, 64, 12, { breakable: true, hp: 2 }), levelPlatform(248, 184, 72, 12, { breakable: true, hp: 2 }), levelPlatform(400, 136, 72, 12, { breakable: true, hp: 2 }),
+  ], [levelEnemy('larva_t3', 432, 136), levelEnemy('ragno_t1', 280, 184)], { item: 'saltoCometa', x: 128, y: 136 }, 'Larva alata e scaffale fragile', 'eliminazione', null, { secondary: 'Polvere di libri' }),
+  defineLevel(24, 3, 'Indice proibito', [
+    levelGround(), levelPlatform(48, 168, 80, 12, { breakable: true, hp: 2 }), levelPlatform(208, 112, 72, 12, { breakable: true, hp: 2 }), levelPlatform(368, 168, 80, 12, { breakable: true, hp: 2 }),
+  ], [levelEnemy('nematode_t2', 240, 112), levelEnemy('larva_t1', 400, 168)], { item: 'saltoRazzo', x: 88, y: 152 }, 'Seppellitore tra gli indici', 'eliminazione', null, { secondary: 'Fogli mobili' }),
+  defineLevel(25, 3, 'Atlante armato', [
+    levelGround(), levelPlatform(72, 184, 72, 12, { breakable: true, hp: 2 }), levelPlatform(224, 136, 64, 12, { breakable: true, hp: 2 }), levelPlatform(376, 184, 72, 12, { breakable: true, hp: 2 }), levelPlatform(480, 136, 56, 12, { breakable: true, hp: 2 }),
+  ], [levelEnemy('nematode_t3', 256, 136), levelEnemy('larva_t2', 408, 184)], { item: 'velocita', x: 104, y: 168 }, 'Nematode velenoso e larva corazzata', 'eliminazione', null, { secondary: 'Atlanti corazzati' }),
+  defineLevel(26, 3, 'Racconto a razzo', [
+    levelGround(), levelPlatform(32, 144, 64, 12, { breakable: true, hp: 2 }), levelPlatform(176, 184, 72, 12, { breakable: true, hp: 2 }), levelPlatform(328, 136, 72, 12, { breakable: true, hp: 2 }), levelPlatform(464, 184, 64, 12, { breakable: true, hp: 2 }),
+  ], [levelEnemy('larva_t3', 360, 136), levelEnemy('ragno_t2', 208, 184)], { item: 'gheppio', x: 64, y: 128 }, 'Larva alata e ragnatela', 'eliminazione', null, { secondary: 'Pagine a razzo' }),
+  defineLevel(27, 3, 'Scaffale a catena', [
+    levelGround(), levelPlatform(88, 176, 64, 12, { breakable: true, hp: 2 }), levelPlatform(240, 128, 72, 12, { breakable: true, hp: 2 }), levelPlatform(392, 176, 64, 12, { breakable: true, hp: 2 }),
+  ], [levelEnemy('larva_t2', 272, 128), levelEnemy('ragno_t2', 424, 176), levelEnemy('nematode_t1', 120, 176)], { item: 'freccia', x: 120, y: 160 }, 'Crollo a catena tra tre nemici', 'eliminazione', null, { secondary: 'Scaffali a catena' }),
+  defineLevel(28, 3, 'Romanzo esplosivo', [
+    levelGround(), levelPlatform(40, 152, 72, 12, { breakable: true, hp: 2 }), levelPlatform(192, 184, 64, 12, { breakable: true, hp: 2 }), levelPlatform(336, 136, 72, 12, { breakable: true, hp: 2 }), levelPlatform(472, 184, 56, 12, { breakable: true, hp: 2 }),
+  ], [levelEnemy('larva_t3', 368, 136), levelEnemy('ragno_t3', 224, 184)], { item: 'lepre', x: 76, y: 136 }, 'Larva alata e ragno armato', 'eliminazione', null, { secondary: 'Romanzi fragili' }),
+  defineLevel(29, 3, 'Biblioteca dei ragni', [
+    levelGround(), levelPlatform(64, 184, 64, 12, { breakable: true, hp: 2 }), levelPlatform(216, 136, 72, 12, { breakable: true, hp: 2 }), levelPlatform(368, 184, 64, 12, { breakable: true, hp: 2 }), levelPlatform(480, 120, 56, 12, { breakable: true, hp: 2 }),
+  ], [levelEnemy('nematode_t3', 248, 136), levelEnemy('larva_t2', 400, 184), levelEnemy('ragno_t2', 508, 120)], { item: 'vulcano', x: 96, y: 168 }, 'Tre nemici tra gli scaffali', 'eliminazione', null, { secondary: 'Ragnatele della biblioteca' }),
+  defineLevel(30, 3, 'Finale della biblioteca', [
+    levelGround(), levelPlatform(48, 160, 80, 12, { breakable: true, hp: 2 }), levelPlatform(200, 104, 72, 12, { breakable: true, hp: 2 }), levelPlatform(352, 160, 80, 12, { breakable: true, hp: 2 }), levelPlatform(464, 104, 64, 12, { breakable: true, hp: 2 }),
+  ], [levelEnemy('larva_t3', 232, 104), levelEnemy('ragno_t3', 384, 160), levelEnemy('nematode_t3', 496, 104)], { item: 'giocattolo', x: 80, y: 144 }, 'Raccogli il giocattolo tra i libri', 'raccolta', null, { secondary: 'Grande scaffale crollante' }),
+
+  defineLevel(31, 4, 'Divano elastico', [
+    levelGround(), levelPlatform(56, 160, 80, 12, { bouncy: true }), levelPlatform(216, 120, 72, 12, { bouncy: true }), levelPlatform(376, 160, 80, 12, { bouncy: true }),
+  ], [levelEnemy('protozo_t1', 248, 120), levelEnemy('collembolo_t1', 416, 160)], { item: 'fulmine', x: 96, y: 144 }, 'Divano che devia le bombe', 'eliminazione', null, { secondary: 'Cuscini elastici' }),
+  defineLevel(32, 4, 'Televisore statico', [
+    levelGround(), levelPlatform(40, 184, 64, 12, { absorb: true }), levelPlatform(184, 144, 72, 12, { bouncy: true }), levelPlatform(344, 184, 64, 12, { absorb: true }), levelPlatform(464, 128, 64, 12, { bouncy: true }),
+  ], [levelEnemy('protozo_t2', 216, 144), levelEnemy('collembolo_t2', 496, 128)], { item: 'cometaVelocita', x: 72, y: 168 }, 'Televisore che assorbe i rimbalzi', 'eliminazione', null, { secondary: 'Schermo statico' }),
+  defineLevel(33, 4, 'Cuscino assorbente', [
+    levelGround(), levelPlatform(96, 152, 64, 12, { pillow: true }), levelPlatform(248, 184, 72, 12, { absorb: true }), levelPlatform(400, 136, 72, 12, { bouncy: true }),
+  ], [levelEnemy('protozo_t3', 280, 184), levelEnemy('collembolo_t3', 432, 136)], { item: 'immunita', x: 128, y: 136 }, 'Ameba divisione sul divano', 'eliminazione', null, { secondary: 'Cuscini attutiti' }),
+  defineLevel(34, 4, 'Tavolo deviato', [
+    levelGround(), levelPlatform(48, 168, 80, 12, { bouncy: true }), levelPlatform(208, 112, 72, 12, { absorb: true }), levelPlatform(368, 168, 80, 12, { bouncy: true }),
+  ], [levelEnemy('acaro_t2', 240, 112), levelEnemy('protozo_t1', 400, 168)], { item: 'bolla', x: 88, y: 152 }, 'Ameba e tavolo deviabile', 'eliminazione', null, { secondary: 'Gambie del tavolo' }),
+  defineLevel(35, 4, 'Lampada a scossa', [
+    levelGround(), levelPlatform(72, 184, 72, 12, { absorb: true }), levelPlatform(224, 136, 64, 12, { bouncy: true }), levelPlatform(376, 184, 72, 12, { absorb: true }), levelPlatform(480, 136, 56, 12, { bouncy: true }),
+  ], [levelEnemy('acaro_t3', 256, 136), levelEnemy('protozo_t2', 408, 184)], { item: 'guscio', x: 104, y: 168 }, 'Acaro fantasma e lampada', 'eliminazione', null, { secondary: 'Luce che vibra' }),
+  defineLevel(36, 4, 'Poltrona saltuaria', [
+    levelGround(), levelPlatform(32, 144, 64, 12, { bouncy: true }), levelPlatform(176, 184, 72, 12, { absorb: true }), levelPlatform(328, 136, 72, 12, { bouncy: true }), levelPlatform(464, 184, 64, 12, { absorb: true }),
+  ], [levelEnemy('collembolo_t2', 208, 184), levelEnemy('protozo_t3', 360, 136)], { item: 'scudoTotal', x: 64, y: 128 }, 'Ameba divisione e poltrona', 'eliminazione', null, { secondary: 'Poltrona elastica' }),
+  defineLevel(37, 4, 'Soggiorno a rimbalzi', [
+    levelGround(), levelPlatform(88, 176, 64, 12, { bouncy: true }), levelPlatform(240, 128, 72, 12, { absorb: true }), levelPlatform(392, 176, 64, 12, { bouncy: true }),
+  ], [levelEnemy('protozo_t2', 272, 128), levelEnemy('acaro_t1', 424, 176), levelEnemy('collembolo_t2', 120, 176)], { item: 'crisalide', x: 120, y: 160 }, 'Tre nemici tra i mobili', 'eliminazione', null, { secondary: 'Rimbalzi deviati' }),
+  defineLevel(38, 4, 'Divano assorbente', [
+    levelGround(), levelPlatform(40, 152, 72, 12, { absorb: true }), levelPlatform(192, 184, 64, 12, { bouncy: true }), levelPlatform(336, 136, 72, 12, { absorb: true }), levelPlatform(472, 184, 56, 12, { bouncy: true }),
+  ], [levelEnemy('protozo_t3', 368, 136), levelEnemy('collembolo_t3', 224, 184)], { item: 'fortezza', x: 76, y: 136 }, 'Ameba velenosa e divano', 'eliminazione', null, { secondary: 'Fodere assorbitori' }),
+  defineLevel(39, 4, 'Salotto a catena', [
+    levelGround(), levelPlatform(64, 184, 64, 12, { bouncy: true }), levelPlatform(216, 136, 72, 12, { absorb: true }), levelPlatform(368, 184, 64, 12, { bouncy: true }), levelPlatform(480, 120, 56, 12, { absorb: true }),
+  ], [levelEnemy('protozo_t3', 248, 136), levelEnemy('acaro_t3', 400, 184), levelEnemy('collembolo_t3', 508, 120)], { item: 'amuleto', x: 96, y: 168 }, 'Tre nemici e rimbalzi a catena', 'eliminazione', null, { secondary: 'Salotto elastico' }),
+  defineLevel(40, 4, 'Grande soggiorno', [
+    levelGround(), levelPlatform(48, 160, 80, 12, { bouncy: true }), levelPlatform(200, 104, 72, 12, { absorb: true }), levelPlatform(352, 160, 80, 12, { bouncy: true }), levelPlatform(464, 104, 64, 12, { absorb: true }),
+  ], [levelEnemy('protozo_t3', 232, 104), levelEnemy('acaro_t3', 384, 160), levelEnemy('collembolo_t2', 496, 104)], { item: 'cuore', x: 80, y: 144 }, 'Raccogli il cuore del soggiorno', 'raccolta', null, { secondary: 'Grande divano' }),
+
+  defineLevel(41, 5, 'Coperta nascondino', [
+    levelGround(), levelPlatform(56, 160, 80, 12, { pillow: true }), levelPlatform(216, 120, 72, 12, { pillow: true }), levelPlatform(376, 160, 80, 12, { pillow: true }),
+  ], [levelEnemy('fungo_t1', 248, 120), levelEnemy('larva_t1', 416, 160)], { item: 'casco', x: 96, y: 144 }, 'Fungo nascosto sotto la coperta', 'eliminazione', null, { secondary: 'Coperte mobili', blankets: [{ x: 210, y: 96, w: 84, h: 28 }] }),
+  defineLevel(42, 5, 'Cuscino attutito', [
+    levelGround(), levelPlatform(40, 184, 64, 12, { pillow: true }), levelPlatform(184, 144, 72, 12, { pillow: true }), levelPlatform(344, 184, 64, 12, { pillow: true }), levelPlatform(464, 128, 64, 12, { pillow: true }),
+  ], [levelEnemy('fungo_t2', 216, 144), levelEnemy('larva_t2', 496, 128)], { item: 'rimbalzo', x: 72, y: 168 }, 'Spore attutite dai cuscini', 'eliminazione', null, { secondary: 'Cuscini soffici', blankets: [{ x: 178, y: 120, w: 84, h: 28 }] }),
+  defineLevel(43, 5, 'Armadio fragile', [
+    levelGround(), levelPlatform(96, 152, 64, 12, { fragile: true }), levelPlatform(248, 184, 72, 12, { pillow: true }), levelPlatform(400, 136, 72, 12, { fragile: true }),
+  ], [levelEnemy('fungo_t3', 432, 136), levelEnemy('larva_t1', 280, 184)], { item: 'pallina', x: 128, y: 136 }, 'Fungo venefico e armadio fragile', 'eliminazione', null, { secondary: "Porta dell'armadio", blankets: [{ x: 242, y: 160, w: 84, h: 28 }] }),
+  defineLevel(44, 5, 'Lenzuolo fantasma', [
+    levelGround(), levelPlatform(48, 168, 80, 12, { pillow: true }), levelPlatform(208, 112, 72, 12, { fragile: true }), levelPlatform(368, 168, 80, 12, { pillow: true }),
+  ], [levelEnemy('collembolo_t1', 240, 112), levelEnemy('fungo_t1', 400, 168)], { item: 'molla', x: 88, y: 152 }, 'Collembolo nascosto nel lenzuolo', 'eliminazione', null, { secondary: 'Lenzuola mobili', blankets: [{ x: 202, y: 88, w: 84, h: 28 }] }),
+  defineLevel(45, 5, 'Comò corazzato', [
+    levelGround(), levelPlatform(72, 184, 72, 12, { pillow: true }), levelPlatform(224, 136, 64, 12, { fragile: true }), levelPlatform(376, 184, 72, 12, { pillow: true }), levelPlatform(480, 136, 56, 12, { fragile: true }),
+  ], [levelEnemy('fungo_t2', 256, 136), levelEnemy('larva_t2', 408, 184)], { item: 'pallone', x: 104, y: 168 }, 'Fungo sparaspore nel comò', 'eliminazione', null, { secondary: 'Cassetti fragili' }),
+  defineLevel(46, 5, 'Notte tossica', [
+    levelGround(), levelPlatform(32, 144, 64, 12, { pillow: true }), levelPlatform(176, 184, 72, 12, { pillow: true }), levelPlatform(328, 136, 72, 12, { fragile: true }), levelPlatform(464, 184, 64, 12, { pillow: true }),
+  ], [levelEnemy('collembolo_t3', 208, 184), levelEnemy('fungo_t3', 360, 136)], { item: 'tennis', x: 64, y: 128 }, 'Notte tossica e cuscini', 'eliminazione', null, { secondary: 'Coperta venefica', blankets: [{ x: 322, y: 112, w: 84, h: 28 }] }),
+  defineLevel(47, 5, 'Letto a molla', [
+    levelGround(), levelPlatform(88, 176, 64, 12, { pillow: true }), levelPlatform(240, 128, 72, 12, { fragile: true }), levelPlatform(392, 176, 64, 12, { pillow: true }),
+  ], [levelEnemy('larva_t2', 272, 128), levelEnemy('collembolo_t2', 424, 176), levelEnemy('fungo_t1', 120, 176)], { item: 'trampolino', x: 120, y: 160 }, 'Letto a molla e fungo nascosto', 'eliminazione', null, { secondary: 'Molla del letto', blankets: [{ x: 114, y: 152, w: 84, h: 28 }] }),
+  defineLevel(48, 5, 'Armadio alato', [
+    levelGround(), levelPlatform(40, 152, 72, 12, { fragile: true }), levelPlatform(192, 184, 64, 12, { pillow: true }), levelPlatform(336, 136, 72, 12, { fragile: true }), levelPlatform(472, 184, 56, 12, { pillow: true }),
+  ], [levelEnemy('larva_t3', 368, 136), levelEnemy('collembolo_t3', 224, 184)], { item: 'gommaBallo', x: 76, y: 136 }, 'Larva alata nell armadio', 'eliminazione', null, { secondary: 'Ante fragili', blankets: [{ x: 186, y: 160, w: 84, h: 28 }] }),
+  defineLevel(49, 5, 'Camera delle spore', [
+    levelGround(), levelPlatform(64, 184, 64, 12, { pillow: true }), levelPlatform(216, 136, 72, 12, { fragile: true }), levelPlatform(368, 184, 64, 12, { pillow: true }), levelPlatform(480, 120, 56, 12, { fragile: true }),
+  ], [levelEnemy('fungo_t3', 248, 136), levelEnemy('larva_t2', 400, 184), levelEnemy('collembolo_t3', 508, 120)], { item: 'pallavolo', x: 96, y: 168 }, 'Spore venefiche nella camera', 'eliminazione', null, { secondary: 'Coperta delle spore', blankets: [{ x: 210, y: 112, w: 84, h: 28 }] }),
+  defineLevel(50, 5, 'Sonno esplosivo', [
+    levelGround(), levelPlatform(48, 160, 80, 12, { pillow: true }), levelPlatform(200, 104, 72, 12, { fragile: true }), levelPlatform(352, 160, 80, 12, { pillow: true }), levelPlatform(464, 104, 64, 12, { fragile: true }),
+  ], [levelEnemy('fungo_t3', 232, 104), levelEnemy('larva_t3', 384, 160), levelEnemy('collembolo_t2', 496, 104)], { item: 'bombaelastica', x: 80, y: 144 }, 'Raccogli la bomba elastica', 'raccolta', null, { secondary: 'Grande letto esplosivo', blankets: [{ x: 194, y: 80, w: 84, h: 28 }] }),
+];
+
+
+// ---- game/levels-b.js ----
+const LEVELS_B = [
+  defineLevel(51, 6, 'Candele spente', [
+    levelGround(), levelPlatform(56, 160, 72, 10), levelPlatform(216, 120, 72, 10), levelPlatform(376, 160, 72, 10),
+  ], [levelEnemy('protozo_t1', 248, 120), levelEnemy('fungo_t1', 412, 160)], { item: 'bombaPlus', x: 92, y: 144 }, 'Buio e candele telegrafiche', 'eliminazione', null, { secondary: 'Cantina buia', candles: [{ x: 120, y: 190 }, { x: 300, y: 190 }, { x: 470, y: 190 }] }),
+  defineLevel(52, 6, 'Bottiglia buia', [
+    levelGround(), levelPlatform(40, 184, 64, 10), levelPlatform(184, 144, 72, 10), levelPlatform(344, 184, 64, 10), levelPlatform(464, 128, 64, 10),
+  ], [levelEnemy('protozo_t2', 216, 144), levelEnemy('fungo_t2', 496, 128)], { item: 'saltoAlto', x: 72, y: 168 }, 'Ameba grande nel buio', 'eliminazione', null, { secondary: 'Bottiglie come fari', candles: [{ x: 80, y: 190 }, { x: 260, y: 190 }, { x: 440, y: 190 }] }),
+  defineLevel(53, 6, 'Cantina profondissima', [
+    levelGround(), levelPlatform(96, 152, 64, 10), levelPlatform(248, 184, 72, 10), levelPlatform(400, 136, 72, 10),
+  ], [levelEnemy('protozo_t3', 280, 184), levelEnemy('fungo_t3', 432, 136)], { item: 'velocita', x: 128, y: 136 }, 'Ameba divisione nella oscurità', 'eliminazione', null, { secondary: 'Oscurità totale', candles: [{ x: 160, y: 190 }, { x: 360, y: 190 }], airless: [{ x: 200, y: 150, w: 70, h: 50 }] }),
+  defineLevel(54, 6, 'Ragno nel buio', [
+    levelGround(), levelPlatform(48, 168, 80, 10), levelPlatform(208, 112, 72, 10), levelPlatform(368, 168, 80, 10),
+  ], [levelEnemy('nematode_t1', 240, 112), levelEnemy('protozo_t1', 400, 168)], { item: 'immunita', x: 88, y: 152 }, 'Nematode e ameba alle candele', 'eliminazione', null, { secondary: 'Ombre mobili', candles: [{ x: 100, y: 190 }, { x: 280, y: 190 }, { x: 460, y: 190 }] }),
+  defineLevel(55, 6, 'Veleno in cantina', [
+    levelGround(), levelPlatform(72, 184, 72, 10), levelPlatform(224, 136, 64, 10), levelPlatform(376, 184, 72, 10), levelPlatform(480, 136, 56, 10),
+  ], [levelEnemy('nematode_t2', 256, 136), levelEnemy('protozo_t2', 408, 184)], { item: 'rimbalzo', x: 104, y: 168 }, 'Seppellitore velenoso', 'eliminazione', null, { secondary: 'Fumi della cantina', candles: [{ x: 140, y: 190 }, { x: 340, y: 190 }], airless: [{ x: 230, y: 110, w: 60, h: 70 }] }),
+  defineLevel(56, 6, 'Ameba subterranea', [
+    levelGround(), levelPlatform(32, 144, 64, 10), levelPlatform(176, 184, 72, 10), levelPlatform(328, 136, 72, 10), levelPlatform(464, 184, 64, 10),
+  ], [levelEnemy('nematode_t3', 360, 136), levelEnemy('protozo_t3', 208, 184)], { item: 'carota', x: 64, y: 128 }, 'Nematode velenoso subterraneo', 'eliminazione', null, { secondary: 'Terra/mobile', candles: [{ x: 120, y: 190 }, { x: 300, y: 190 }, { x: 480, y: 190 }] }),
+  defineLevel(57, 6, 'Candela che trema', [
+    levelGround(), levelPlatform(88, 176, 64, 10), levelPlatform(240, 128, 72, 10), levelPlatform(392, 176, 64, 10),
+  ], [levelEnemy('fungo_t2', 272, 128), levelEnemy('nematode_t2', 424, 176), levelEnemy('protozo_t1', 120, 176)], { item: 'mela', x: 120, y: 160 }, 'Spore e nematodi alle candele', 'eliminazione', null, { secondary: 'Fiamma tremolante', candles: [{ x: 150, y: 190 }, { x: 350, y: 190 }] }),
+  defineLevel(58, 6, 'Soffocamento', [
+    levelGround(), levelPlatform(40, 152, 72, 10), levelPlatform(192, 184, 64, 10), levelPlatform(336, 136, 72, 10), levelPlatform(472, 184, 56, 10),
+  ], [levelEnemy('fungo_t3', 368, 136), levelEnemy('protozo_t3', 224, 184)], { item: 'scudo', x: 76, y: 136 }, 'Zona senza aria e spore', 'sopravvivenza', 22 * 60, { secondary: 'ARIA RARA', candles: [{ x: 120, y: 190 }, { x: 300, y: 190 }], airless: [{ x: 180, y: 130, w: 100, h: 70 }] }),
+  defineLevel(59, 6, 'Protozoi subterranei', [
+    levelGround(), levelPlatform(64, 184, 64, 10), levelPlatform(216, 136, 72, 10), levelPlatform(368, 184, 64, 10), levelPlatform(480, 120, 56, 10),
+  ], [levelEnemy('protozo_t3', 248, 136), levelEnemy('fungo_t3', 400, 184), levelEnemy('nematode_t3', 508, 120)], { item: 'stella', x: 96, y: 168 }, 'Tre nemici nel sottosuolo', 'eliminazione', null, { secondary: 'Grotte buie', candles: [{ x: 140, y: 190 }, { x: 330, y: 190 }, {x: 500, y: 190}], airless: [{ x: 210, y: 110, w: 70, h: 70 }] }),
+  defineLevel(60, 6, 'Cantina finale', [
+    levelGround(), levelPlatform(48, 160, 80, 10), levelPlatform(200, 104, 72, 10), levelPlatform(352, 160, 80, 10), levelPlatform(464, 104, 64, 10),
+  ], [levelEnemy('protozo_t3', 232, 104), levelEnemy('fungo_t3', 384, 160), levelEnemy('nematode_t2', 496, 104)], { item: 'orologio', x: 80, y: 144 }, "Raccogli l'orologio nella cantina", 'raccolta', null, { secondary: 'Grande cantina buia', candles: [{ x: 120, y: 190 }, { x: 280, y: 190 }, { x: 450, y: 190 }], airless: [{ x: 330, y: 130, w: 70, h: 70 }] }),
+
+  defineLevel(61, 7, 'Trave fragile', [
+    levelGround(), levelPlatform(56, 160, 80, 10, { fragile: true }), levelPlatform(216, 120, 72, 10, { fragile: true }), levelPlatform(376, 160, 80, 10, { fragile: true }),
+  ], [levelEnemy('ragno_t1', 248, 120), levelEnemy('nematode_t1', 416, 160)], { item: 'bombaDoppia', x: 96, y: 144 }, 'Travi che cedono alle esplosioni', 'eliminazione', null, { secondary: 'Soffitta polverosa' }),
+  defineLevel(62, 7, 'Assi che cedono', [
+    levelGround(), levelPlatform(40, 184, 64, 10, { fragile: true }), levelPlatform(184, 144, 72, 10, { fragile: true }), levelPlatform(344, 184, 64, 10, { fragile: true }), levelPlatform(464, 128, 64, 10, { fragile: true }),
+  ], [levelEnemy('ragno_t2', 216, 144), levelEnemy('nematode_t2', 496, 128)], { item: 'esplosioneMega', x: 72, y: 168 }, 'Assi fragili e ragnatela', 'eliminazione', null, { secondary: 'Chiodi sporgenti' }),
+  defineLevel(63, 7, 'Ragno in soffitta', [
+    levelPlatform(0, 200, 190, 24, { oneWay: false }), levelPlatform(260, 200, 288, 24, { oneWay: false }), levelPlatform(96, 152, 64, 10, { fragile: true }), levelPlatform(248, 184, 72, 10, { fragile: true }), levelPlatform(400, 136, 72, 10, { fragile: true }),
+  ], [levelEnemy('ragno_t3', 432, 136), levelEnemy('nematode_t1', 128, 152)], { item: 'bombaGrezza', x: 280, y: 168 }, 'Vuoto tra le travi', 'eliminazione', null, { secondary: 'Vuoto della soffitta', traps: [{ x: 190, y: 214, w: 70, h: 10, type: 'spikes' }] }),
+  defineLevel(64, 7, 'Larva nel fieno', [
+    levelGround(), levelPlatform(48, 168, 80, 10, { fragile: true }), levelPlatform(208, 112, 72, 10, { fragile: true }), levelPlatform(368, 168, 80, 10, { fragile: true }),
+  ], [levelEnemy('larva_t1', 240, 112), levelEnemy('ragno_t1', 400, 168)], { item: 'micciaLenta', x: 88, y: 152 }, 'Larva e travi fragili', 'eliminazione', null, { secondary: 'Fieno infiammabile' }),
+  defineLevel(65, 7, 'Soffitto crollante', [
+    levelGround(), levelPlatform(72, 184, 72, 10, { fragile: true }), levelPlatform(224, 136, 64, 10, { fragile: true }), levelPlatform(376, 184, 72, 10, { fragile: true }), levelPlatform(480, 136, 56, 10, { fragile: true }),
+  ], [levelEnemy('nematode_t3', 256, 136), levelEnemy('larva_t2', 408, 184)], { item: 'bombaSlime', x: 104, y: 168 }, 'Nematode armato sul solaio', 'eliminazione', null, { secondary: 'Travi marce' }),
+  defineLevel(66, 7, 'Ala di larva', [
+    levelPlatform(0, 200, 170, 24, { oneWay: false }), levelPlatform(240, 200, 308, 24, { oneWay: false }), levelPlatform(32, 144, 64, 10, { fragile: true }), levelPlatform(176, 184, 72, 10, { fragile: true }), levelPlatform(328, 136, 72, 10, { fragile: true }), levelPlatform(464, 184, 64, 10, { fragile: true }),
+  ], [levelEnemy('larva_t3', 360, 136), levelEnemy('ragno_t2', 208, 184)], { item: 'bombaChain', x: 64, y: 128 }, 'Larva alata sopra il vuoto', 'eliminazione', null, { secondary: 'Vuoto e ali', traps: [{ x: 170, y: 214, w: 70, h: 10, type: 'spikes' }] }),
+  defineLevel(67, 7, 'Trappola di travi', [
+    levelGround(), levelPlatform(88, 176, 64, 10, { fragile: true }), levelPlatform(240, 128, 72, 10, { fragile: true }), levelPlatform(392, 176, 64, 10, { fragile: true }),
+  ], [levelEnemy('larva_t2', 272, 128), levelEnemy('ragno_t2', 424, 176), levelEnemy('nematode_t1', 120, 176)], { item: 'bombaRapida', x: 120, y: 160 }, 'Trappola di travi crollanti', 'eliminazione', null, { secondary: 'Trappola a scatto' }),
+  defineLevel(68, 7, 'Veleno in soffitta', [
+    levelPlatform(0, 200, 180, 24, { oneWay: false }), levelPlatform(250, 200, 298, 24, { oneWay: false }), levelPlatform(40, 152, 72, 10, { fragile: true }), levelPlatform(192, 184, 64, 10, { fragile: true }), levelPlatform(336, 136, 72, 10, { fragile: true }), levelPlatform(472, 184, 56, 10, { fragile: true }),
+  ], [levelEnemy('larva_t3', 368, 136), levelEnemy('ragno_t3', 224, 184)], { item: 'saltoAlto', x: 76, y: 136 }, 'Veleno e vuoto della soffitta', 'eliminazione', null, { secondary: 'Aria rara', traps: [{ x: 180, y: 214, w: 70, h: 10, type: 'spikes' }], airless: [{ x: 330, y: 110, w: 70, h: 70 }] }),
+  defineLevel(69, 7, 'Soffitta armata', [
+    levelGround(), levelPlatform(64, 184, 64, 10, { fragile: true }), levelPlatform(216, 136, 72, 10, { fragile: true }), levelPlatform(368, 184, 64, 10, { fragile: true }), levelPlatform(480, 120, 56, 10, { fragile: true }),
+  ], [levelEnemy('ragno_t3', 248, 136), levelEnemy('nematode_t3', 400, 184), levelEnemy('larva_t2', 508, 120)], { item: 'saltoLunga', x: 96, y: 168 }, 'Tre nemici armati in soffitta', 'eliminazione', null, { secondary: 'Travi corazzate' }),
+  defineLevel(70, 7, 'Finale soffitta', [
+    levelPlatform(0, 200, 160, 24, { oneWay: false }), levelPlatform(230, 200, 318, 24, { oneWay: false }), levelPlatform(48, 160, 80, 10, { fragile: true }), levelPlatform(200, 104, 72, 10, { fragile: true }), levelPlatform(352, 160, 80, 10, { fragile: true }), levelPlatform(464, 104, 64, 10, { fragile: true }),
+  ], [levelEnemy('larva_t3', 232, 104), levelEnemy('ragno_t3', 384, 160), levelEnemy('nematode_t3', 496, 104)], { item: 'saltoFeather', x: 80, y: 144 }, 'Raccogli la piuma sul vuoto', 'raccolta', null, { secondary: 'Grande solaio fragile', traps: [{ x: 160, y: 214, w: 70, h: 10, type: 'spikes' }] }),
+
+  defineLevel(71, 8, 'Germoglio esplosivo', [
+    levelGround(), levelPlatform(60, 160, 72, 10), levelPlatform(216, 120, 72, 10), levelPlatform(376, 160, 72, 10),
+  ], [levelEnemy('acaro_t1', 248, 120), levelEnemy('larva_t1', 412, 160)], { item: 'saltoGomma', x: 92, y: 144 }, 'Piante che crescono dopo le bombe', 'eliminazione', null, { secondary: 'Germoglio commestibile', plantSpots: [{ x: 150, y: 200 }, { x: 330, y: 200 }] }),
+  defineLevel(72, 8, 'Piante che crescono', [
+    levelGround(), levelPlatform(44, 184, 64, 10), levelPlatform(184, 144, 72, 10), levelPlatform(344, 184, 64, 10), levelPlatform(464, 128, 64, 10),
+  ], [levelEnemy('acaro_t2', 216, 144), levelEnemy('larva_t2', 496, 128)], { item: 'velocita', x: 72, y: 168 }, 'Crescita vegetale a catena', 'eliminazione', null, { secondary: 'Vasi esplosivi', plantSpots: [{ x: 120, y: 200 }, { x: 300, y: 200 }, { x: 460, y: 200 }] }),
+  defineLevel(73, 8, 'Serra alata', [
+    levelGround(), levelPlatform(100, 152, 64, 10), levelPlatform(248, 184, 72, 10), levelPlatform(400, 136, 72, 10),
+  ], [levelEnemy('larva_t3', 432, 136), levelEnemy('acaro_t3', 280, 184)], { item: 'immunita', x: 128, y: 136 }, 'Larva alata tra le piante', 'eliminazione', null, { secondary: 'Vasi volatili', plantSpots: [{ x: 180, y: 200 }, { x: 380, y: 200 }] }),
+  defineLevel(74, 8, 'Fiore saltatore', [
+    levelGround(), levelPlatform(52, 168, 80, 10), levelPlatform(208, 112, 72, 10), levelPlatform(368, 168, 80, 10),
+  ], [levelEnemy('collembolo_t1', 240, 112), levelEnemy('acaro_t1', 400, 168)], { item: 'rimbalzo', x: 88, y: 152 }, 'Fiore saltatore e acari', 'eliminazione', null, { secondary: 'Petioli elastici', plantSpots: [{ x: 140, y: 200 }, { x: 340, y: 200 }] }),
+  defineLevel(75, 8, 'Veleno verde', [
+    levelGround(), levelPlatform(76, 184, 72, 10), levelPlatform(224, 136, 64, 10), levelPlatform(376, 184, 72, 10), levelPlatform(480, 136, 56, 10),
+  ], [levelEnemy('collembolo_t3', 256, 136), levelEnemy('larva_t2', 408, 184)], { item: 'carota', x: 104, y: 168 }, 'Collembolo tossico nella serra', 'eliminazione', null, { secondary: 'Foglie velenose', plantSpots: [{ x: 160, y: 200 }, { x: 350, y: 200 }], airless: [{ x: 220, y: 110, w: 60, h: 70 }] }),
+  defineLevel(76, 8, 'Acari nella serra', [
+    levelGround(), levelPlatform(36, 144, 64, 10), levelPlatform(176, 184, 72, 10), levelPlatform(328, 136, 72, 10), levelPlatform(464, 184, 64, 10),
+  ], [levelEnemy('acaro_t3', 360, 136), levelEnemy('collembolo_t2', 208, 184)], { item: 'mela', x: 64, y: 128 }, 'Acaro fantasma tra i vasi', 'eliminazione', null, { secondary: 'Terra fertile', plantSpots: [{ x: 130, y: 200 }, { x: 310, y: 200 }, { x: 470, y: 200 }] }),
+  defineLevel(77, 8, 'Crescita a catena', [
+    levelGround(), levelPlatform(92, 176, 64, 10), levelPlatform(240, 128, 72, 10), levelPlatform(392, 176, 64, 10),
+  ], [levelEnemy('larva_t2', 272, 128), levelEnemy('acaro_t2', 424, 176), levelEnemy('collembolo_t1', 120, 176)], { item: 'scudo', x: 120, y: 160 }, 'Piante che bloccano i rimbalzi', 'eliminazione', null, { secondary: 'Crescita a catena', plantSpots: [{ x: 170, y: 200 }, { x: 330, y: 200 }] }),
+  defineLevel(78, 8, 'Larva verde', [
+    levelPlatform(0, 200, 180, 24, { oneWay: false }), levelPlatform(250, 200, 298, 24, { oneWay: false }), levelPlatform(40, 152, 72, 10), levelPlatform(192, 184, 64, 10), levelPlatform(336, 136, 72, 10), levelPlatform(472, 184, 56, 10),
+  ], [levelEnemy('larva_t3', 368, 136), levelEnemy('acaro_t3', 224, 184)], { item: 'stella', x: 76, y: 136 }, 'Larva verde sopra il vuoto', 'eliminazione', null, { secondary: 'Vuoto della serra', traps: [{ x: 180, y: 214, w: 70, h: 10, type: 'spikes' }], plantSpots: [{ x: 300, y: 200 }] }),
+  defineLevel(79, 8, 'Serra tossica', [
+    levelGround(), levelPlatform(68, 184, 64, 10), levelPlatform(216, 136, 72, 10), levelPlatform(368, 184, 64, 10), levelPlatform(480, 120, 56, 10),
+  ], [levelEnemy('acaro_t3', 248, 136), levelEnemy('larva_t3', 400, 184), levelEnemy('collembolo_t3', 508, 120)], { item: 'orologio', x: 96, y: 168 }, 'Tre nemici tra piante tossiche', 'eliminazione', null, { secondary: 'Spore della serra', plantSpots: [{ x: 150, y: 200 }, { x: 330, y: 200 }, {x: 490, y: 200}], airless: [{ x: 210, y: 110, w: 70, h: 70 }] }),
+  defineLevel(80, 8, 'Grande serra', [
+    levelGround(), levelPlatform(52, 160, 80, 10), levelPlatform(200, 104, 72, 10), levelPlatform(352, 160, 80, 10), levelPlatform(464, 104, 64, 10),
+  ], [levelEnemy('acaro_t3', 232, 104), levelEnemy('larva_t3', 384, 160), levelEnemy('collembolo_t2', 496, 104)], { item: 'farfalla', x: 80, y: 144 }, 'Raccogli la farfalla nella serra', 'raccolta', null, { secondary: 'Grande serra esplosiva', plantSpots: [{ x: 140, y: 200 }, { x: 300, y: 200 }, { x: 460, y: 200 }] }),
+
+  defineLevel(81, 9, 'Nastro partenza', [
+    levelGround(), levelPlatform(56, 160, 80, 10, { conveyor: 1.1 }), levelPlatform(216, 120, 72, 10, { conveyor: -1.1 }), levelPlatform(376, 160, 80, 10, { conveyor: 1.1 }),
+  ], [levelEnemy('collembolo_t1', 248, 120), levelEnemy('protozo_t1', 416, 160)], { item: 'scudoTotal', x: 96, y: 144 }, 'Nastri che muovono le bombe', 'eliminazione', null, { secondary: 'Nastro meccanico', gears: [{ x: 160, y: 188, r: 18, dir: 1 }, { x: 400, y: 188, r: 18, dir: -1 }] }),
+  defineLevel(82, 9, 'Ingranaggio veloce', [
+    levelGround(), levelPlatform(40, 184, 64, 10, { conveyor: -1.4 }), levelPlatform(184, 144, 72, 10, { conveyor: 1.4 }), levelPlatform(344, 184, 64, 10, { conveyor: -1.4 }), levelPlatform(464, 128, 64, 10, { conveyor: 1.4 }),
+  ], [levelEnemy('collembolo_t2', 216, 144), levelEnemy('protozo_t2', 496, 128)], { item: 'crisalide', x: 72, y: 168 }, 'Ingranaggi rapidi e collemboli', 'eliminazione', null, { secondary: 'Ingranaggi motore', gears: [{ x: 130, y: 188, r: 20, dir: -1 }, { x: 330, y: 188, r: 20, dir: 1 }] }),
+  defineLevel(83, 9, 'Collembolo meccanico', [
+    levelGround(), levelPlatform(96, 152, 64, 10, { conveyor: 1.2 }), levelPlatform(248, 184, 72, 10, { conveyor: -1.2 }), levelPlatform(400, 136, 72, 10, { conveyor: 1.2 }),
+  ], [levelEnemy('collembolo_t3', 280, 184), levelEnemy('ragno_t1', 432, 136)], { item: 'fortezza', x: 128, y: 136 }, 'Collembolo tossico sul nastro', 'eliminazione', null, { secondary: 'Meccanismo a molla', gears: [{ x: 190, y: 188, r: 18, dir: 1 }, { x: 450, y: 188, r: 18, dir: -1 }] }),
+  defineLevel(84, 9, 'Ragno meccanico', [
+    levelGround(), levelPlatform(48, 168, 80, 10, { conveyor: -1.1 }), levelPlatform(208, 112, 72, 10, { conveyor: 1.1 }), levelPlatform(368, 168, 80, 10, { conveyor: -1.1 }),
+  ], [levelEnemy('ragno_t2', 240, 112), levelEnemy('protozo_t1', 400, 168)], { item: 'amuleto', x: 88, y: 152 }, 'Ragno tessitore sul garage', 'eliminazione', null, { secondary: 'Ragnatela mexanica', gears: [{ x: 150, y: 188, r: 18, dir: -1 }, { x: 390, y: 188, r: 18, dir: 1 }] }),
+  defineLevel(85, 9, 'Nastro inverso', [
+    levelGround(), levelPlatform(72, 184, 72, 10, { conveyor: 1.5 }), levelPlatform(224, 136, 64, 10, { conveyor: -1.5 }), levelPlatform(376, 184, 72, 10, { conveyor: 1.5 }), levelPlatform(480, 136, 56, 10, { conveyor: -1.5 }),
+  ], [levelEnemy('protozo_t2', 256, 136), levelEnemy('collembolo_t2', 408, 184)], { item: 'cuore', x: 104, y: 168 }, 'Nastro inverso e ameba', 'eliminazione', null, { secondary: 'Motore inverso', gears: [{ x: 160, y: 188, r: 20, dir: 1 }, { x: 360, y: 188, r: 20, dir: -1 }] }),
+  defineLevel(86, 9, 'Veleno meccanico', [
+    levelGround(), levelPlatform(32, 144, 64, 10, { conveyor: -1.2 }), levelPlatform(176, 184, 72, 10, { conveyor: 1.2 }), levelPlatform(328, 136, 72, 10, { conveyor: -1.2 }), levelPlatform(464, 184, 64, 10, { conveyor: 1.2 }),
+  ], [levelEnemy('collembolo_t3', 208, 184), levelEnemy('ragno_t3', 360, 136)], { item: 'pallina', x: 64, y: 128 }, 'Veleno sugli ingranaggi', 'eliminazione', null, { secondary: 'Olio velenoso', gears: [{ x: 130, y: 188, r: 18, dir: -1 }, { x: 330, y: 188, r: 18, dir: 1 }, {x: 480, y: 188, r: 18, dir: -1}] }),
+  defineLevel(87, 9, 'Ameba sul nastro', [
+    levelGround(), levelPlatform(88, 176, 64, 10, { conveyor: 1.3 }), levelPlatform(240, 128, 72, 10, { conveyor: -1.3 }), levelPlatform(392, 176, 64, 10, { conveyor: 1.3 }),
+  ], [levelEnemy('protozo_t3', 272, 128), levelEnemy('ragno_t2', 424, 176), levelEnemy('collembolo_t1', 120, 176)], { item: 'molla', x: 120, y: 160 }, 'Ameba divisione sul nastro', 'eliminazione', null, { secondary: 'Nastro a catena', gears: [{ x: 180, y: 188, r: 18, dir: 1 }, { x: 400, y: 188, r: 18, dir: -1 }] }),
+  defineLevel(88, 9, 'Ingranaggi a catena', [
+    levelPlatform(0, 200, 180, 24, { oneWay: false, conveyor: 1 }), levelPlatform(250, 200, 298, 24, { oneWay: false, conveyor: -1 }), levelPlatform(40, 152, 72, 10, { conveyor: -1.2 }), levelPlatform(192, 184, 64, 10, { conveyor: 1.2 }), levelPlatform(336, 136, 72, 10, { conveyor: -1.2 }), levelPlatform(472, 184, 56, 10, { conveyor: 1.2 }),
+  ], [levelEnemy('protozo_t3', 368, 136), levelEnemy('ragno_t3', 224, 184)], { item: 'pallone', x: 76, y: 136 }, 'Ingranaggi e vuoto meccanico', 'eliminazione', null, { secondary: 'Vuoto del garage', traps: [{ x: 180, y: 214, w: 70, h: 10, type: 'spikes' }], gears: [{ x: 140, y: 188, r: 20, dir: 1 }, { x: 350, y: 188, r: 20, dir: -1 }] }),
+  defineLevel(89, 9, 'Garage tossico', [
+    levelGround(), levelPlatform(64, 184, 64, 10, { conveyor: 1.4 }), levelPlatform(216, 136, 72, 10, { conveyor: -1.4 }), levelPlatform(368, 184, 64, 10, { conveyor: 1.4 }), levelPlatform(480, 120, 56, 10, { conveyor: -1.4 }),
+  ], [levelEnemy('collembolo_t3', 248, 136), levelEnemy('protozo_t3', 400, 184), levelEnemy('ragno_t3', 508, 120)], { item: 'tennis', x: 96, y: 168 }, 'Tre nemici meccanici tossici', 'eliminazione', null, { secondary: 'Garage velenoso', gears: [{ x: 150, y: 188, r: 18, dir: 1 }, { x: 330, y: 188, r: 18, dir: -1 }, {x: 500, y: 188, r: 18, dir: 1}], airless: [{ x: 210, y: 110, w: 70, h: 70 }] }),
+  defineLevel(90, 9, 'Grande garage', [
+    levelGround(), levelPlatform(48, 160, 80, 10, { conveyor: -1.2 }), levelPlatform(200, 104, 72, 10, { conveyor: 1.2 }), levelPlatform(352, 160, 80, 10, { conveyor: -1.2 }), levelPlatform(464, 104, 64, 10, { conveyor: 1.2 }),
+  ], [levelEnemy('collembolo_t3', 232, 104), levelEnemy('protozo_t2', 384, 160), levelEnemy('ragno_t2', 496, 104)], { item: 'trampolino', x: 80, y: 144 }, 'Raccogli il trampolino meccanico', 'raccolta', null, { secondary: 'Grande nastro meccanico', gears: [{ x: 140, y: 188, r: 20, dir: -1 }, { x: 320, y: 188, r: 20, dir: 1 }, {x: 480, y: 188, r: 20, dir: -1}] }),
+
+  defineLevel(91, 10, 'Interruttore armato', [
+    levelGround(), levelPlatform(56, 160, 80, 10, { group: 'A' }), levelPlatform(216, 120, 72, 10, { group: 'A', inactive: true }), levelPlatform(376, 160, 80, 10, { group: 'B' }),
+  ], [levelEnemy('nematode_t3', 248, 120), levelEnemy('acaro_t3', 416, 160)], { item: 'gommaBallo', x: 96, y: 144 }, 'Interruttore che attiva le piattaforme', 'eliminazione', null, { secondary: 'Circuito elettrico', switches: [{ x: 150, y: 184, target: 'A' }, { x: 330, y: 184, target: 'B' }] }),
+  defineLevel(92, 10, 'Piattaforma commuta', [
+    levelGround(), levelPlatform(40, 184, 64, 10, { group: 'A', inactive: true }), levelPlatform(184, 144, 72, 10, { group: 'B' }), levelPlatform(344, 184, 64, 10, { group: 'A' }), levelPlatform(464, 128, 64, 10, { group: 'B', inactive: true }),
+  ], [levelEnemy('collembolo_t3', 216, 144), levelEnemy('larva_t3', 496, 128)], { item: 'pallavolo', x: 72, y: 168 }, 'Piattaforme commutate a scacco', 'eliminazione', null, { secondary: 'Interruttori a leva', switches: [{ x: 130, y: 184, target: 'A' }, { x: 320, y: 184, target: 'B' }] }),
+  defineLevel(93, 10, 'Fungo commutato', [
+    levelGround(), levelPlatform(96, 152, 64, 10, { group: 'A' }), levelPlatform(248, 184, 72, 10, { group: 'B', inactive: true }), levelPlatform(400, 136, 72, 10, { group: 'A' }),
+  ], [levelEnemy('fungo_t3', 432, 136), levelEnemy('protozo_t3', 280, 184)], { item: 'bombaelastica', x: 128, y: 136 }, 'Fungo venefico e circuito', 'eliminazione', null, { secondary: 'Spore commutate', switches: [{ x: 170, y: 184, target: 'A' }, { x: 350, y: 184, target: 'B' }] }),
+  defineLevel(94, 10, 'Ragno commutato', [
+    levelGround(), levelPlatform(48, 168, 80, 10, { group: 'B' }), levelPlatform(208, 112, 72, 10, { group: 'A', inactive: true }), levelPlatform(368, 168, 80, 10, { group: 'B' }),
+  ], [levelEnemy('ragno_t3', 240, 112), levelEnemy('nematode_t3', 400, 168)], { item: 'cipolla', x: 88, y: 152 }, 'Ragno armato e interruttore', 'eliminazione', null, { secondary: 'Ragnatela commutata', switches: [{ x: 150, y: 184, target: 'A' }, { x: 330, y: 184, target: 'B' }] }),
+  defineLevel(95, 10, 'Ameba commutata', [
+    levelGround(), levelPlatform(72, 184, 72, 10, { group: 'A', inactive: true }), levelPlatform(224, 136, 64, 10, { group: 'B' }), levelPlatform(376, 184, 72, 10, { group: 'A' }), levelPlatform(480, 136, 56, 10, { group: 'B', inactive: true }),
+  ], [levelEnemy('protozo_t3', 256, 136), levelEnemy('acaro_t3', 408, 184)], { item: 'carota', x: 104, y: 168 }, 'Ameba divisione e piattaforma mobile', 'eliminazione', null, { secondary: "Circuito dell'ameba", switches: [{ x: 160, y: 184, target: 'A' }, { x: 350, y: 184, target: 'B' }] }),
+  defineLevel(96, 10, 'Larva commutata', [
+    levelGround(), levelPlatform(32, 144, 64, 10, { group: 'B' }), levelPlatform(176, 184, 72, 10, { group: 'A' }), levelPlatform(328, 136, 72, 10, { group: 'B', inactive: true }), levelPlatform(464, 184, 64, 10, { group: 'A' }),
+  ], [levelEnemy('larva_t3', 360, 136), levelEnemy('collembolo_t3', 208, 184)], { item: 'mela', x: 64, y: 128 }, 'Larva alata e interruttori', 'eliminazione', null, { secondary: 'Ali commutate', switches: [{ x: 130, y: 184, target: 'A' }, { x: 300, y: 184, target: 'B' }] }),
+  defineLevel(97, 10, 'Fortezza commutata', [
+    levelGround(), levelPlatform(88, 176, 64, 10, { group: 'A' }), levelPlatform(240, 128, 72, 10, { group: 'B', inactive: true }), levelPlatform(392, 176, 64, 10, { group: 'A' }),
+  ], [levelEnemy('fungo_t3', 272, 128), levelEnemy('ragno_t3', 424, 176), levelEnemy('nematode_t2', 120, 176)], { item: 'scudo', x: 120, y: 160 }, 'Fortezza di interruttori', 'eliminazione', null, { secondary: 'Bastioni elettrici', switches: [{ x: 170, y: 184, target: 'A' }, { x: 350, y: 184, target: 'B' }] }),
+  defineLevel(98, 10, 'Notte commutata', [
+    levelPlatform(0, 200, 180, 24, { oneWay: false }), levelPlatform(250, 200, 298, 24, { oneWay: false }), levelPlatform(40, 152, 72, 10, { group: 'A' }), levelPlatform(192, 184, 64, 10, { group: 'B', inactive: true }), levelPlatform(336, 136, 72, 10, { group: 'A' }), levelPlatform(472, 184, 56, 10, { group: 'B' }),
+  ], [levelEnemy('larva_t3', 368, 136), levelEnemy('protozo_t3', 224, 184)], { item: 'stella', x: 76, y: 136 }, 'Notte commutata sul vuoto', 'eliminazione', null, { secondary: 'Vuoto elettrico', traps: [{ x: 180, y: 214, w: 70, h: 10, type: 'spikes' }], switches: [{ x: 130, y: 184, target: 'A' }, { x: 300, y: 184, target: 'B' }] }),
+  defineLevel(99, 10, 'Sala giochi tossica', [
+    levelGround(), levelPlatform(64, 184, 64, 10, { group: 'A', inactive: true }), levelPlatform(216, 136, 72, 10, { group: 'B' }), levelPlatform(368, 184, 64, 10, { group: 'A' }), levelPlatform(480, 120, 56, 10, { group: 'B', inactive: true }),
+  ], [levelEnemy('acaro_t3', 248, 136), levelEnemy('fungo_t3', 400, 184), levelEnemy('collembolo_t3', 508, 120)], { item: 'orologio', x: 96, y: 168 }, 'Tre nemici e sala tossica', 'eliminazione', null, { secondary: 'Giochi venefici', switches: [{ x: 150, y: 184, target: 'A' }, { x: 330, y: 184, target: 'B' }], airless: [{ x: 210, y: 110, w: 70, h: 70 }] }),
+  defineLevel(100, 10, 'Attico definitivo', [
+    levelPlatform(0, 200, 160, 24, { oneWay: false }), levelPlatform(230, 200, 318, 24, { oneWay: false }), levelPlatform(48, 160, 80, 10, { group: 'A' }), levelPlatform(200, 104, 72, 10, { group: 'B', inactive: true }), levelPlatform(352, 160, 80, 10, { group: 'A' }), levelPlatform(464, 104, 64, 10, { group: 'B' }),
+  ], [levelEnemy('protozo_t3', 232, 104), levelEnemy('nematode_t3', 384, 160), levelEnemy('fungo_t3', 496, 104)], { item: 'diamante', x: 80, y: 144 }, 'Raccogli il diamante finale', 'raccolta', null, { secondary: 'Attico definitivo', traps: [{ x: 160, y: 214, w: 70, h: 10, type: 'spikes' }], switches: [{ x: 110, y: 184, target: 'A' }, { x: 290, y: 184, target: 'B' }], airless: [{ x: 340, y: 120, w: 70, h: 80 }] }),
+];
+
+const SURVIVAL_ARENA = defineLevel(0, 1, 'Arena sopravvivenza', [
+  levelGround(), levelPlatform(56, 160, 80, 10), levelPlatform(216, 120, 72, 10), levelPlatform(376, 160, 80, 10),
+], [], null, 'Ondate infinite in un arena fissa', 'sopravvivenza', null, { secondary: 'Modalita sopravvivenza e catena' });
+
+
+// ---- game/levels.js ----
+const LEVELS = [...LEVELS_A, ...LEVELS_B];
+
+const getLevelById = (id) => LEVELS.find((level) => level.id === id);
+
+const getLevelsByArea = (area) => LEVELS.filter((level) => level.area === area);
+
+const getAreaTheme = (area) => AREA_THEMES.find((theme) => theme.id === area) || AREA_THEMES[0];
+
+
+
+// ---- game/entities.js ----
+function createPlayer(x, y) {
+  const hitbox = 32 * 0.6;
+  return {
+    x, y, w: hitbox, h: hitbox, spriteSize: 32,
+    vx: 0, vy: 0, facing: 1,
+    onGround: false, coyote: 0, jumpBuffer: 0, bombBuffer: 0,
+    dropTimer: 0, diveUsed: false,
+    lives: PHYSICS.startingLives,
+    invulnerable: 0, stun: 0, throwCooldown: 0,
+    poison: 0, suffocation: 0,
+    dead: false, respawnTimer: 0, deathCause: null,
+    powerups: {}, afterimages: [],
+    lastSafe: { x, y },
+  };
+}
+
+function createEnemy(typeId, centerX, feetY, options = {}) {
+  const type = getEnemyType(typeId);
+  if (!type) throw new Error(`Tipo nemico sconosciuto: ${typeId}`);
+  const w = type.flying ? 26 : 24;
+  const h = type.flying ? 24 : 24;
+  return {
+    type: typeId,
+    x: centerX - w / 2,
+    y: feetY - h,
+    w, h,
+    vx: 0, vy: 0, dir: options.dir || -1,
+    hp: type.hp, maxHp: type.hp, armor: type.armor,
+    onGround: false, timer: 30 + (Math.abs(Math.floor(centerX)) % 60),
+    state: 'active', buried: false, phased: false, phaseTimer: 90,
+    hidden: false, dead: false, noSplit: Boolean(options.noSplit),
+    drop: type.drop, points: type.points,
+  };
+}
+
+function createBomb(x, y, vx, vy, options = {}) {
+  return {
+    x, y, w: 10, h: 10, vx, vy,
+    age: 0, bounces: 0,
+    maxBounces: options.maxBounces ?? BOMB_RULES.maxBounces,
+    slime: false, stuckTo: null,
+    fuseDelay: options.fuseDelay ?? BOMB_RULES.fuseDelaySeconds,
+    fuseDuration: BOMB_RULES.fuseSeconds,
+    fuseStarted: false, fuseTimer: 0,
+    slimeBoost: options.slimeBoost ?? 0.25,
+    chain: Boolean(options.chain),
+    ownerGrace: 1,
+    exploded: false,
+  };
+}
+
+function createItemEntity(itemId, x, y, options = {}) {
+  const item = getItemById(itemId);
+  if (!item) throw new Error(`Item sconosciuto: ${itemId}`);
+  return {
+    itemId, x: x - 6, y: y - 6, w: 12, h: 12,
+    vx: options.vx || 0, vy: options.vy || 0,
+    hidden: Boolean(options.hidden), collected: false,
+    life: options.hidden ? Infinity : 600,
+    bob: Math.abs(Math.floor(x + y)) % 20,
+  };
+}
+
+function createProjectile(x, y, vx, vy, kind, options = {}) {
+  return {
+    x, y, w: kind === 'web' ? 10 : 8, h: kind === 'web' ? 10 : 8,
+    vx, vy, kind,
+    gravity: kind === 'spore' ? 0.12 : 0,
+    life: options.life || 240,
+    poison: kind === 'spore' || kind === 'poison',
+    dead: false,
+  };
+}
+
+function createParticle(x, y, vx, vy, color, life = 30, size = 2, gravity = 0.08) {
+  return { x, y, vx, vy, color, life, maxLife: life, size, gravity };
+}
+
+function createExplosion(x, y, radius) {
+  return { x, y, radius, life: 18, maxLife: 18, kills: 0 };
+}
+
+function createPoisonCloud(x, y, radius = 14, life = 180) {
+  return { x, y, radius, life, maxLife: life };
+}
+
+function createAfterimage(player) {
+  return { x: player.x, y: player.y, facing: player.facing, life: 20, maxLife: 20 };
+}
+
+
+// ---- game/item-art.js ----
+function drawItemIcon(context, item, centerX, centerY, time = 0, scale = 1) {
+  const rows = item.icon.split('/');
+  const size = 7 * scale;
+  const left = Math.round(centerX - size / 2);
+  const top = Math.round(centerY - size / 2);
+  // Power-up: alone pulsante; diamante: scintilla; oggetti comuni: opachi.
+  const powerup = item.rarity === 'powerup';
+  const diamond = item.id === 'diamante';
+
+  context.save();
+  if (powerup) {
+    const pulse = 0.35 + 0.25 * Math.sin(time * 0.12);
+    context.globalAlpha = pulse;
+    context.strokeStyle = item.accent;
+    context.lineWidth = scale;
+    context.strokeRect(left - 2 * scale, top - 2 * scale, size + 4 * scale, size + 4 * scale);
+    context.globalAlpha = 1;
+  }
+  if (diamond) {
+    const sparkle = 0.45 + 0.55 * Math.abs(Math.sin(time * 0.09));
+    context.globalAlpha = sparkle;
+    context.fillStyle = '#ffffff';
+    context.fillRect(left + size - 1, top - 2, scale, 3 * scale);
+    context.fillRect(left + size - 2, top - 1, 3 * scale, scale);
+    context.globalAlpha = 1;
+  }
+  for (let row = 0; row < rows.length; row += 1) {
+    for (let column = 0; column < rows[row].length; column += 1) {
+      const pixel = rows[row][column];
+      if (pixel === '.') continue;
+      if (pixel === 'o') context.fillStyle = item.color;
+      else if (pixel === 'a') context.fillStyle = item.accent;
+      else if (pixel === 'd') context.fillStyle = '#27221f';
+      else if (pixel === 'w') context.fillStyle = '#ffffff';
+      else continue;
+      context.fillRect(left + column * scale, top + row * scale, scale, scale);
+    }
+  }
+  context.restore();
+}
+
+
+// ---- game/world.js ----
+// Simulazione fixed-step: fisica, bombe, AI, item, camera e meccaniche di zona.
+const worldCenter = (body) => ({ x: body.x + body.w / 2, y: body.y + body.h / 2 });
+
+const worldActivePlatforms = (world) => world.platforms.filter((platform) => platform.active && !platform.destroyed);
+
+function worldMoveBody(world, body, options = {}) {
+  const platforms = worldActivePlatforms(world);
+  const previousX = body.x;
+  const previousY = body.y;
+  body.x += body.vx;
+  for (const platform of platforms) {
+    if (platform.oneWay) continue;
+    if (!rectsOverlap(body, platform)) continue;
+    if (body.vx > 0 && previousX + body.w <= platform.x + 3) {
+      body.x = platform.x - body.w;
+      body.vx = 0;
+    } else if (body.vx < 0 && previousX >= platform.x + platform.w - 3) {
+      body.x = platform.x + platform.w;
+      body.vx = 0;
+    }
+  }
+  body.x = clamp(body.x, 0, world.level.width - body.w);
+
+  const previousBottom = body.y + body.h;
+  body.y += body.vy;
+  body.onGround = false;
+  body.groundPlatform = null;
+  for (const platform of platforms) {
+    if (options.dropTimer > 0 && platform.oneWay) continue;
+    const horizontal = body.x + body.w > platform.x + 1 && body.x < platform.x + platform.w - 1;
+    if (!horizontal) continue;
+    if (platform.oneWay) {
+      if (body.vy >= 0 && previousBottom <= platform.y + 2 && body.y + body.h >= platform.y) {
+        body.y = platform.y - body.h;
+        body.vy = 0;
+        body.onGround = true;
+        body.groundPlatform = platform;
+      }
+      continue;
+    }
+    if (!rectsOverlap(body, platform)) continue;
+    if (body.vy >= 0 && previousBottom <= platform.y + 4) {
+      body.y = platform.y - body.h;
+      body.vy = 0;
+      body.onGround = true;
+      body.groundPlatform = platform;
+    } else if (body.vy < 0 && previousY >= platform.y + platform.h - 4) {
+      body.y = platform.y + platform.h;
+      body.vy = 0;
+    }
+  }
+  if (body.onGround && body.groundPlatform?.conveyor) body.x += body.groundPlatform.conveyor;
+  return body.groundPlatform;
+}
+
+function worldAddScore(world, points, useChain = false) {
+  const chainMultiplier = useChain ? world.multiplier : 1;
+  const itemMultiplier = !useChain && world.player.powerups.multiplier > 0 ? 2 : 1;
+  world.score += Math.round(points * chainMultiplier * itemMultiplier);
+}
+
+function worldSpawnParticles(world, x, y, color, count = 8, speed = 2) {
+  for (let index = 0; index < count; index += 1) {
+    const angle = world.rng() * Math.PI * 2;
+    const velocity = speed * (0.4 + world.rng());
+    world.particles.push(createParticle(
+      x, y, Math.cos(angle) * velocity, Math.sin(angle) * velocity - 0.5,
+      color, 20 + Math.floor(world.rng() * 20), 1 + Math.floor(world.rng() * 2),
+    ));
+  }
+}
+
+function worldRespawnPlayer(world) {
+  const player = world.player;
+  player.dead = false;
+  player.x = world.level.spawn.x;
+  player.y = world.level.spawn.y;
+  player.vx = 0;
+  player.vy = 0;
+  player.stun = 0;
+  player.poison = 0;
+  player.suffocation = 0;
+  player.deathCause = null;
+  const speedBonus = player.powerups.speed > 0 ? 1 : 0;
+  player.powerups = {};
+  player.afterimages = [];
+  player.invulnerable = PHYSICS.respawnInvulnerability + speedBonus;
+  player.onGround = false;
+  player.groundPlatform = null;
+  world.bombs = [];
+  world.projectiles = [];
+  world.camera.x = 0;
+}
+
+// Il contatto nemico non chiama questa funzione: solo le cause di morte consentite.
+function worldDamagePlayer(world, cause, audio) {
+  const player = world.player;
+  if (player.dead || world.status !== 'playing') return false;
+  if (player.powerups.immunity > 0) {
+    if (cause === 'caduta' || cause === 'vuoto') {
+      player.x = world.level.spawn.x;
+      player.y = world.level.spawn.y;
+      player.vy = 0;
+    }
+    audio.play('shield');
+    return false;
+  }
+  if (player.powerups.shield > 0) {
+    player.powerups.shield = 0;
+    player.invulnerable = 30;
+    audio.play('shield');
+    return false;
+  }
+  if (player.invulnerable > 0 && cause !== 'avvelenamento' && cause !== 'soffocamento') return false;
+
+  player.dead = true;
+  player.deathCause = cause;
+  player.lives -= 1;
+  player.respawnTimer = 90;
+  player.vx = 0;
+  player.vy = 0;
+  world.bombs = [];
+  world.projectiles = [];
+  const center = worldCenter(player);
+  worldSpawnParticles(world, center.x, center.y, '#67e8f9', 18, 3);
+  audio.play(cause === 'avvelenamento' ? 'poison' : 'playerDie');
+  if (cause === 'ferimento') audio.play('hurt');
+  if (player.lives <= 0) world.status = 'gameover';
+  return true;
+}
+
+function worldApplyPoison(world, amount, audio) {
+  const player = world.player;
+  if (player.dead || player.powerups.immunity > 0) return;
+  player.poison = clamp(player.poison + amount, 0, 100);
+  audio.play('poison');
+  if (player.poison >= 100) worldDamagePlayer(world, 'avvelenamento', audio);
+}
+
+function worldKillEnemy(world, enemy, audio) {
+  if (enemy.dead) return;
+  enemy.dead = true;
+  if (world.mode === 'survival' || world.mode === 'chain') world.survival.kills += 1;
+  const type = getEnemyType(enemy.type);
+  const center = worldCenter(enemy);
+  world.chainCount = world.chainTimer > 0 ? world.chainCount + 1 : 1;
+  world.chainTimer = world.chainWindow;
+  world.multiplier = Math.min(SCORING.maxMultiplier, 1 + Math.floor((world.chainCount - 1) / 2));
+  worldAddScore(world, type.points, true);
+  audio.play('enemyDie');
+  worldSpawnParticles(world, center.x, center.y, type.color, 12, 2.4);
+
+  if (world.rng() < 0.72) {
+    const dropId = type.drop || getItemDropTable()[Math.floor(world.rng() * getItemDropTable().length)];
+    world.items.push(createItemEntity(dropId, center.x, center.y, {
+      vx: (world.rng() - 0.5) * 2.4, vy: -2.2,
+    }));
+  }
+  if (type.poisonOnDeath) world.poisonClouds.push(createPoisonCloud(center.x, center.y, 18, 180));
+  if (type.splitOnDeath && !enemy.noSplit) {
+    for (const offset of [-12, 12]) {
+      const minion = createEnemy('protozo_t1', center.x + offset, enemy.y + enemy.h, { noSplit: true });
+      minion.hp = 1;
+      minion.maxHp = 1;
+      minion.vx = offset > 0 ? 1 : -1;
+      world.enemies.push(minion);
+    }
+  }
+}
+
+function worldToggleSwitch(world, switchEntity, audio) {
+  if (switchEntity.cooldown > 0) return;
+  switchEntity.cooldown = 30;
+  switchEntity.on = !switchEntity.on;
+  for (const platform of world.platforms) {
+    if (platform.group === switchEntity.target) platform.active = !platform.active;
+  }
+  audio.play('switch');
+}
+
+function worldExplodeBomb(world, bomb, audio) {
+  if (bomb.exploded) return;
+  bomb.exploded = true;
+  const center = worldCenter(bomb);
+  const radius = BOMB_RULES.explosionRadius
+    * (world.player.powerups.radius > 0 ? 1.25 : 1)
+    * (bomb.chain ? 1.15 : 1);
+  world.explosions.push(createExplosion(center.x, center.y, radius));
+  world.shake = 8;
+  audio.play('explosion');
+
+  const playerCenter = worldCenter(world.player);
+  if (bomb.ownerGrace <= 0 && distanceBetween(playerCenter, center) < radius + 10) worldDamagePlayer(world, 'esplosione', audio);
+
+  for (const enemy of world.enemies) {
+    if (enemy.dead || enemy.buried || enemy.phased) continue;
+    const enemyCenter = worldCenter(enemy);
+    if (distanceBetween(enemyCenter, center) > radius + 12) continue;
+    if (enemy.armor > 0) {
+      enemy.armor -= 1;
+      worldSpawnParticles(world, enemyCenter.x, enemyCenter.y, '#e5e7eb', 5, 1.5);
+      continue;
+    }
+    enemy.hp -= 1 + (world.player.powerups.damage > 0 ? 1 : 0);
+    if (enemy.hp <= 0) worldKillEnemy(world, enemy, audio);
+  }
+
+  for (const platform of world.platforms) {
+    if (!platform.active || platform.destroyed || platform.plant) continue;
+    const closestX = clamp(center.x, platform.x, platform.x + platform.w);
+    const closestY = clamp(center.y, platform.y, platform.y + platform.h);
+    if (Math.hypot(center.x - closestX, center.y - closestY) > radius) continue;
+    if (platform.breakable) {
+      platform.hp -= 1;
+      if (platform.hp <= 0) platform.collapseTimer = 30;
+    }
+    if (platform.fragile) platform.collapseTimer = Math.min(platform.collapseTimer || 20, 20);
+  }
+
+  for (const switchEntity of world.switches) {
+    if (distanceBetween(center, { x: switchEntity.x, y: switchEntity.y }) < radius + 12) worldToggleSwitch(world, switchEntity, audio);
+  }
+  for (const spot of world.plantSpots) {
+    if (distanceBetween(center, spot) < radius + 24) spot.timer = 60;
+  }
+  for (const enemy of world.enemies) enemy.revealTimer = 120;
+
+  for (const other of world.bombs) {
+    if (other === bomb || other.exploded) continue;
+    const otherCenter = worldCenter(other);
+    if (distanceBetween(otherCenter, center) > radius + 16) continue;
+    if (other.slime) {
+      if (!other.fuseStarted) {
+        other.fuseStarted = true;
+        other.fuseTimer = 12;
+      } else {
+        other.fuseTimer = Math.min(other.fuseTimer, Math.max(6, 18 * (1 - other.slimeBoost)));
+      }
+      audio.play('fuse');
+    } else if (bomb.chain || world.player.powerups.chain > 0) {
+      worldExplodeBomb(world, other, audio);
+    }
+  }
+}
+
+function worldThrowBomb(world, audio) {
+  const player = world.player;
+  const activeBombs = world.bombs.filter((bomb) => !bomb.exploded).length;
+  const maxActive = BOMB_RULES.maxActive + (player.powerups.bombCapacity > 0 ? 1 : 0);
+  if (activeBombs >= maxActive || player.throwCooldown > 0) return;
+  const center = worldCenter(player);
+  const bomb = createBomb(center.x + player.facing * 8, center.y - 2,
+    player.facing * BOMB_RULES.throwSpeedX + player.vx * 0.25,
+    BOMB_RULES.throwSpeedY, {
+      maxBounces: BOMB_RULES.maxBounces + (player.powerups.bounce > 0 ? BOMB_RULES.bounceBoost : 0),
+      fuseDelay: BOMB_RULES.fuseDelaySeconds + (player.powerups.fuse > 0 ? 0.5 : 0),
+      slimeBoost: player.powerups.slime > 0 ? 0.5 : 0.25,
+      chain: player.powerups.chain > 0,
+    });
+  world.bombs.push(bomb);
+  player.throwCooldown = Math.max(3, Math.round(BOMB_RULES.throwCooldownFrames * (player.powerups.cooldown > 0 ? 0.5 : 1)));
+  audio.play('throw');
+}
+
+function worldUpdatePlayer(world, input, audio) {
+  const player = world.player;
+  if (input.wasPressed('jump')) player.jumpBuffer = PHYSICS.inputBufferFrames;
+  if (input.wasPressed('bomb')) player.bombBuffer = PHYSICS.inputBufferFrames;
+  player.jumpBuffer = Math.max(0, player.jumpBuffer - 1);
+  player.bombBuffer = Math.max(0, player.bombBuffer - 1);
+  player.throwCooldown = Math.max(0, player.throwCooldown - 1);
+  player.invulnerable = Math.max(0, player.invulnerable - 1);
+  player.dropTimer = Math.max(0, player.dropTimer - 1);
+
+  if (player.stun > 0) {
+    player.stun -= 1;
+    player.vx = approach(player.vx, 0, 0.08);
+  } else {
+    const direction = (input.isDown('right') ? 1 : 0) - (input.isDown('left') ? 1 : 0);
+    const slippery = player.onGround && player.groundPlatform?.slippery;
+    const acceleration = slippery ? PHYSICS.slipperyAcceleration
+      : player.onGround ? PHYSICS.playerAcceleration : PHYSICS.playerAirAcceleration;
+    if (direction) {
+      player.vx = approach(player.vx, direction * PHYSICS.playerSpeed, acceleration);
+      player.facing = direction;
+    } else {
+      player.vx = approach(player.vx, 0, slippery ? PHYSICS.slipperyFriction : PHYSICS.playerFriction);
+    }
+    if (!player.onGround) {
+      if (input.isDown('up')) player.vy -= 0.035;
+      if (input.isDown('down')) player.vy += 0.055;
+    }
+  }
+
+  if (player.onGround) player.coyote = PHYSICS.coyoteFrames;
+  else player.coyote = Math.max(0, player.coyote - 1);
+
+  if (player.jumpBuffer > 0) {
+    if (player.onGround || player.coyote > 0) {
+      if (input.isDown('down') && player.groundPlatform?.oneWay) {
+        player.dropTimer = 10;
+        player.y += 2;
+        player.onGround = false;
+        player.groundPlatform = null;
+      } else {
+        const jumpMultiplier = player.powerups.jump > 0 ? 1.25 : 1;
+        player.vy = PHYSICS.jumpVelocity * jumpMultiplier;
+        player.onGround = false;
+        player.groundPlatform = null;
+        player.coyote = 0;
+        player.diveUsed = false;
+        audio.play('jump');
+      }
+      player.jumpBuffer = 0;
+    } else if (input.isDown('down') && !player.diveUsed) {
+      player.vy = PHYSICS.diveVelocity;
+      player.diveUsed = true;
+      player.jumpBuffer = 0;
+      audio.play('jump');
+    }
+  }
+
+  player.vy = Math.min(PHYSICS.maxFallSpeed, player.vy + PHYSICS.gravity);
+  worldMoveBody(world, player, { dropTimer: player.dropTimer });
+  if (player.onGround && !player.dead) player.lastSafe = { x: player.x, y: player.y };
+  if (player.onGround) player.diveUsed = false;
+
+  if (player.bombBuffer > 0) {
+    worldThrowBomb(world, audio);
+    player.bombBuffer = 0;
+  }
+
+  if (player.powerups.speed > 0 && world.time % 3 === 0) player.afterimages.push(createAfterimage(player));
+  if (player.y > world.level.height + 24) worldDamagePlayer(world, 'caduta', audio);
+}
+
+function worldUpdateBomb(world, bomb, audio) {
+  if (bomb.exploded) return;
+  bomb.age += 1;
+  bomb.ownerGrace = Math.max(0, bomb.ownerGrace - 1);
+  const center = worldCenter(bomb);
+
+  if (!bomb.slime) {
+    bomb.vy += BOMB_RULES.gravity;
+    for (const gear of world.gears) {
+      if (distanceBetween(center, gear) < gear.r + 12) bomb.vx += gear.dir * 0.08;
+    }
+    const previousX = bomb.x;
+    const previousY = bomb.y;
+    bomb.x += bomb.vx;
+    bomb.y += bomb.vy;
+    let collision = null;
+    let vertical = false;
+    if (bomb.x < 0 || bomb.x + bomb.w > world.level.width) {
+      collision = { x: clamp(bomb.x, 0, world.level.width - bomb.w), y: bomb.y, w: 1, h: bomb.h };
+      vertical = false;
+    } else {
+      for (const platform of worldActivePlatforms(world)) {
+        if (!rectsOverlap(bomb, platform)) continue;
+        if (platform.oneWay && !(bomb.vy >= 0 && previousY + bomb.h <= platform.y + 3)) continue;
+        collision = platform;
+        vertical = previousY + bomb.h <= platform.y + 3 || previousY >= platform.y + platform.h - 3;
+        break;
+      }
+    }
+    if (collision) {
+      if (vertical) bomb.y = collision.y - bomb.h;
+      else if (bomb.vx > 0) bomb.x = collision.x - bomb.w;
+      else bomb.x = collision.x + collision.w;
+      bomb.bounces += 1;
+      if (bomb.bounces >= bomb.maxBounces) {
+        bomb.slime = true;
+        bomb.vx = 0;
+        bomb.vy = 0;
+        bomb.stuckTo = collision;
+        audio.play('slime');
+      } else {
+        if (collision.metal) {
+          if (vertical) bomb.vy = -Math.abs(bomb.vy) * 0.82;
+          else bomb.vx = -bomb.vx * 0.9;
+        } else if (collision.absorb) {
+          bomb.vx *= 0.35;
+          bomb.vy = vertical ? 0 : bomb.vy * 0.35;
+        } else if (collision.bouncy) {
+          bomb.vx += (center.x - (collision.x + collision.w / 2)) * 0.08;
+          if (vertical) bomb.vy = -Math.abs(bomb.vy) * 0.8;
+          else bomb.vx = -bomb.vx * 0.8;
+        } else if (vertical) {
+          bomb.vy = -Math.abs(bomb.vy) * BOMB_RULES.bounceDamping;
+        } else {
+          bomb.vx = -bomb.vx * 0.76;
+        }
+        audio.play('bounce');
+      }
+    }
+    if (bomb.onGround || bomb.stuckTo?.conveyor) bomb.x += bomb.stuckTo?.conveyor || 0;
+  } else if (bomb.stuckTo?.conveyor) {
+    bomb.x += bomb.stuckTo.conveyor;
+  }
+
+  for (const other of world.bombs) {
+    if (other === bomb || !other.slime || other.exploded) continue;
+    if (distanceBetween(worldCenter(other), center) < 16) {
+      if (!other.fuseStarted) {
+        other.fuseStarted = true;
+        other.fuseTimer = 12;
+      } else {
+        other.fuseTimer = Math.min(other.fuseTimer, Math.max(6, 18 * (1 - other.slimeBoost)));
+      }
+    }
+  }
+
+  const seconds = bomb.age / 60;
+  if (!bomb.fuseStarted && seconds >= bomb.fuseDelay) {
+    bomb.fuseStarted = true;
+    bomb.fuseTimer = bomb.fuseDuration * 60;
+    audio.play('fuse');
+  }
+  if (bomb.fuseStarted) {
+    bomb.fuseTimer -= 1;
+    if (bomb.fuseTimer <= 0) worldExplodeBomb(world, bomb, audio);
+  }
+}
+
+function worldShootEnemy(world, enemy, type, audio) {
+  if (enemy.timer > 0 || enemy.buried) return;
+  const center = worldCenter(enemy);
+  const playerCenter = worldCenter(world.player);
+  const distance = distanceBetween(center, playerCenter);
+  const direction = sign(playerCenter.x - center.x) || 1;
+  const shoot = (kind, vx, vy) => {
+    const projectile = createProjectile(center.x, center.y, vx, vy, kind);
+    if (kind === 'acid' || kind === 'poison') projectile.gravity = 0.08;
+    world.projectiles.push(projectile);
+  };
+  if (type.attack === 'web' && distance < 190) {
+    shoot('web', direction * 2.2, -0.4);
+    enemy.timer = 150;
+  } else if (type.attack === 'webVolley' && distance < 210) {
+    shoot('web', direction * 2.4, -1.1);
+    shoot('web', direction * 2.4, 0);
+    shoot('web', direction * 2.4, 1.1);
+    enemy.timer = 180;
+  } else if (type.attack === 'acid' && distance < 220) {
+    shoot('acid', direction * 1.8, -1.6);
+    enemy.timer = 150;
+  } else if (type.attack === 'spore' && distance < 200) {
+    shoot('spore', direction * 1.4, -2.2);
+    enemy.timer = 170;
+  } else if (type.attack === 'sporeVolley' && distance < 220) {
+    shoot('spore', direction * 1.2, -2.5);
+    shoot('spore', direction * 1.8, -1.8);
+    shoot('spore', direction * 2.2, -1.1);
+    enemy.timer = 210;
+  } else if (type.attack === 'poisonSpit' && distance < 180) {
+    shoot('poison', direction * 1.7, -1.3);
+    enemy.timer = 160;
+  } else if (type.behavior === 'ambush' && distance < 56) {
+    world.poisonClouds.push(createPoisonCloud(center.x, center.y, 16, 150));
+    enemy.timer = 180;
+  } else if (['web', 'webVolley', 'acid', 'spore', 'sporeVolley', 'poisonSpit'].includes(type.attack)) {
+    enemy.timer = 30;
+  }
+  if (enemy.timer === 0 && !['web', 'webVolley', 'acid', 'spore', 'sporeVolley', 'poisonSpit'].includes(type.attack)) enemy.timer = 60;
+  if (type.attack !== 'none') audio.play('ui');
+}
+
+function worldUpdateEnemy(world, enemy, audio) {
+  if (enemy.dead) return;
+  const type = getEnemyType(enemy.type);
+  const player = world.player;
+  const speedFactor = player.powerups.speed > 0 ? 0.5 : 1;
+  const speed = type.speed * speedFactor;
+  enemy.timer -= 1;
+  enemy.dropTimer = Math.max(0, (enemy.dropTimer || 0) - 1);
+  enemy.revealTimer = Math.max(0, (enemy.revealTimer || 0) - 1);
+
+  if (type.phased) {
+    enemy.phaseTimer -= 1;
+    if (enemy.phaseTimer <= 0) {
+      enemy.phased = !enemy.phased;
+      enemy.phaseTimer = enemy.phased ? 120 : 90;
+    }
+  }
+  const center = worldCenter(enemy);
+  enemy.hidden = !enemy.revealTimer && world.blankets.some((blanket) => pointInRect(center.x, center.y, blanket))
+    && distanceBetween(center, worldCenter(player)) > 42;
+
+  if (type.behavior === 'burrow') {
+    if (enemy.buried) {
+      if (enemy.timer <= 0) {
+        enemy.buried = false;
+        enemy.x = player.x;
+        enemy.y = player.y - enemy.h;
+        enemy.vy = -2;
+        enemy.timer = 180;
+      }
+      return;
+    }
+    if (enemy.timer <= 0) {
+      enemy.buried = true;
+      enemy.timer = 90;
+      return;
+    }
+  }
+
+  if (type.flying) {
+    const playerCenter = worldCenter(player);
+    enemy.vx = approach(enemy.vx, sign(playerCenter.x - center.x) * speed, 0.05);
+    enemy.vy = approach(enemy.vy, clamp((playerCenter.y - center.y) * 0.02, -0.8, 0.8) + Math.sin(world.time * 0.05) * 0.3, 0.05);
+    enemy.x += enemy.vx;
+    enemy.y += enemy.vy;
+    enemy.x = clamp(enemy.x, 0, world.level.width - enemy.w);
+    enemy.y = clamp(enemy.y, 16, 176);
+  } else {
+    if (!type.stationary) {
+      if (['hop', 'fastHop', 'powerHop', 'toxicHop', 'phaseHop'].includes(type.behavior)) {
+        if (enemy.onGround && enemy.timer <= 0) {
+          const power = type.behavior === 'powerHop' || type.behavior === 'toxicHop' ? -5.8 : -4.6;
+          enemy.vy = power;
+          enemy.vx = sign(worldCenter(player).x - center.x) * Math.max(0.8, speed);
+          enemy.timer = type.behavior === 'fastHop' ? 45 : 70;
+          enemy.onGround = false;
+        }
+      } else if (type.behavior === 'spiderDrop' && worldCenter(player).y > center.y + 20 && enemy.timer <= 0) {
+        enemy.dropTimer = 10;
+        enemy.y += 2;
+        enemy.onGround = false;
+        enemy.vy = 2.2;
+        enemy.timer = 90;
+      } else if (!['webShot', 'webVolley', 'sporeShot', 'venomSpores'].includes(type.behavior)) {
+        const directionToPlayer = sign(worldCenter(player).x - center.x) || enemy.dir;
+        if (type.behavior === 'ooze' || type.behavior === 'bigOoze' || type.behavior === 'splitPoison') enemy.dir = directionToPlayer;
+        enemy.vx = enemy.dir * speed;
+        if (enemy.onGround) {
+          const aheadX = enemy.dir > 0 ? enemy.x + enemy.w + 4 : enemy.x - 4;
+          const aheadY = enemy.y + enemy.h + 4;
+          const groundAhead = worldActivePlatforms(world).some((platform) => pointInRect(aheadX, aheadY, platform));
+          if (!groundAhead) enemy.dir *= -1;
+        }
+      } else {
+        enemy.vx = 0;
+      }
+    } else {
+      enemy.vx = 0;
+    }
+    if (!type.stationary) enemy.vy = Math.min(PHYSICS.maxFallSpeed, enemy.vy + PHYSICS.gravity);
+    worldMoveBody(world, enemy, { dropTimer: enemy.dropTimer || 0 });
+  }
+
+  if (type.behavior === 'toxicHop' && !enemy.onGround && world.time % 12 === 0) {
+    world.poisonClouds.push(createPoisonCloud(center.x, center.y + 8, 8, 60));
+  }
+  worldShootEnemy(world, enemy, type, audio);
+  if (enemy.y > world.level.height + 24) worldKillEnemy(world, enemy, audio);
+}
+
+function worldUpdateProjectile(world, projectile, audio) {
+  if (projectile.dead) return;
+  projectile.life -= 1;
+  projectile.vy += projectile.gravity;
+  projectile.x += projectile.vx;
+  projectile.y += projectile.vy;
+  if (projectile.life <= 0 || projectile.y > world.level.height + 20) {
+    projectile.dead = true;
+    return;
+  }
+  if (worldActivePlatforms(world).some((platform) => rectsOverlap(projectile, platform))) {
+    projectile.dead = true;
+    return;
+  }
+  if (rectsOverlap(projectile, world.player)) {
+    projectile.dead = true;
+    if (projectile.poison) worldApplyPoison(world, 34, audio);
+    else worldDamagePlayer(world, 'ferimento', audio);
+  }
+}
+
+function worldApplyItem(world, entity, audio) {
+  if (entity.collected) return;
+  const item = getItemById(entity.itemId);
+  const player = world.player;
+  const effect = item.effect;
+  entity.collected = true;
+  if (entity.hidden) world.hiddenCollected = true;
+  if (effect.type === 'score') worldAddScore(world, effect.points);
+  else if (effect.type === 'shield') player.powerups.shield = Math.max(player.powerups.shield || 0, effect.duration);
+  else if (effect.type === 'multiplier') player.powerups.multiplier = Math.max(player.powerups.multiplier || 0, effect.duration);
+  else if (effect.type === 'mixed') {
+    worldAddScore(world, effect.points || 250);
+    player.powerups.immunity = Math.max(player.powerups.immunity || 0, 120);
+    player.powerups.shield = Math.max(player.powerups.shield || 0, effect.duration);
+  } else {
+    player.powerups[effect.type] = Math.max(player.powerups[effect.type] || 0, effect.duration);
+  }
+  if (item.points && effect.type !== 'score') worldAddScore(world, item.points);
+  audio.play(item.rarity === 'prezioso' ? 'itemDiamond' : item.rarity === 'powerup' ? 'powerup' : 'itemCommon');
+  const center = worldCenter(entity);
+  worldSpawnParticles(world, center.x, center.y, item.accent, item.rarity === 'prezioso' ? 18 : 8, 1.8);
+}
+
+function worldUpdateItem(world, entity) {
+  if (entity.collected) return;
+  if (!entity.hidden) {
+    entity.life -= 1;
+    entity.vy = Math.min(PHYSICS.maxFallSpeed, entity.vy + PHYSICS.gravity);
+    worldMoveBody(world, entity);
+    if (entity.life <= 0) entity.collected = true;
+  }
+  if (!entity.collected && rectsOverlap(entity, world.player)) worldApplyItem(world, entity, world.audio);
+}
+
+// Dead-zone orizzontale: la camera si ferma quando il giocatore e al centro.
+function worldUpdateCamera(world) {
+  const player = world.player;
+  const centerX = player.x + player.w / 2;
+  const screenX = centerX - world.camera.x;
+  const deadLeft = 96;
+  const deadRight = VIEW_WIDTH - 96;
+  let target = world.camera.x;
+  if (screenX < deadLeft) target = centerX - deadLeft;
+  else if (screenX > deadRight) target = centerX - deadRight;
+  world.camera.x = clamp(target, 0, world.level.width - VIEW_WIDTH);
+}
+
+function worldUpdateSurvival(world, audio) {
+  if (world.mode !== 'survival' && world.mode !== 'chain') return;
+  const survival = world.survival;
+  survival.spawnTimer -= 1;
+  const alive = world.enemies.filter((enemy) => !enemy.dead).length;
+  const maximum = world.mode === 'chain' ? 8 : 10;
+  if (survival.spawnTimer <= 0 && alive < maximum) {
+    const order = getSurvivalEnemyOrder();
+    const typeId = order[survival.spawned % order.length];
+    const x = survival.spawned % 2 === 0 ? 70 + (survival.spawned * 37) % 360 : 470 - (survival.spawned * 29) % 360;
+    const enemy = createEnemy(typeId, x, 200);
+    world.enemies.push(enemy);
+    survival.spawned += 1;
+    survival.spawnTimer = Math.max(45, 150 - survival.wave * 6);
+  }
+  if (survival.kills > 0 && survival.kills % 5 === 0 && survival.lastWaveKills !== survival.kills) {
+    survival.lastWaveKills = survival.kills;
+    survival.wave += 1;
+    audio.play('wave');
+  }
+}
+
+function createWorld(level, mode = 'campaign') {
+  const source = mode === 'survival' || mode === 'chain' ? SURVIVAL_ARENA : level;
+  const world = {
+    level: source,
+    mode,
+    theme: getAreaTheme(source.area),
+    player: createPlayer(source.spawn.x, source.spawn.y),
+    platforms: source.platforms.map((platform) => ({
+      ...platform, active: !platform.inactive, destroyed: false, collapseTimer: 0, hp: platform.hp || 2,
+    })),
+    enemies: source.enemies.map((enemy) => createEnemy(enemy.type, enemy.x, enemy.feetY)),
+    bombs: [], projectiles: [], particles: [], explosions: [], poisonClouds: [], debris: [],
+    items: source.hidden ? [createItemEntity(source.hidden.item, source.hidden.x, source.hidden.y, { hidden: true })] : [],
+    traps: source.traps.map((trap) => ({ ...trap })),
+    airless: source.airless.map((zone) => ({ ...zone })),
+    candles: source.candles.map((candle) => ({ ...candle })),
+    blankets: source.blankets.map((blanket) => ({ ...blanket })),
+    gears: source.gears.map((gear) => ({ ...gear })),
+    switches: source.switches.map((switchEntity) => ({ w: 12, h: 16, cooldown: 0, on: false, ...switchEntity })),
+    plantSpots: [],
+    camera: { x: 0 },
+    score: 0, chainCount: 0, chainTimer: 0, multiplier: 1,
+    chainWindow: mode === 'chain' ? 90 : SCORING.chainWindowFrames,
+    time: 0, status: 'playing', exitActive: false, hiddenCollected: false,
+    shake: 0, rng: createRng((source.id || 1) * 997 + 17),
+    survival: { wave: 1, spawnTimer: 90, spawned: 0, kills: 0, lastWaveKills: 0 },
+    audio: null,
+  };
+  const plantPlatforms = source.plantSpots.map((spot) => ({
+    x: spot.x - 6, y: spot.y, w: 12, h: 0, oneWay: true, plant: true, active: false, destroyed: false,
+  }));
+  world.platforms.push(...plantPlatforms);
+  world.plantSpots = source.plantSpots.map((spot, index) => ({
+    ...spot, growth: 0, timer: 0, platform: plantPlatforms[index],
+  }));
+  return world;
+}
+
+function continueWorld(world) {
+  world.player.lives = PHYSICS.startingLives;
+  world.player.dead = false;
+  world.status = 'playing';
+  worldRespawnPlayer(world);
+}
+
+function updateWorld(world, input, audio) {
+  if (world.status !== 'playing') return;
+  world.audio = audio;
+  world.time += 1;
+  world.shake = Math.max(0, world.shake - 0.5);
+  world.chainTimer = Math.max(0, world.chainTimer - 1);
+  if (world.chainTimer === 0) {
+    world.chainCount = 0;
+    world.multiplier = 1;
+  }
+  for (const [effect, frames] of Object.entries(world.player.powerups)) {
+    if (frames <= 1) delete world.player.powerups[effect];
+    else world.player.powerups[effect] = frames - 1;
+  }
+  for (const afterimage of world.player.afterimages) afterimage.life -= 1;
+  world.player.afterimages = world.player.afterimages.filter((afterimage) => afterimage.life > 0);
+
+  if (world.player.dead) {
+    world.player.respawnTimer -= 1;
+    if (world.player.respawnTimer <= 0 && world.status === 'playing') worldRespawnPlayer(world);
+  } else {
+    worldUpdatePlayer(world, input, audio);
+  }
+
+  for (const platform of world.platforms) {
+    if (platform.collapseTimer > 0) {
+      platform.collapseTimer -= 1;
+      if (platform.collapseTimer === 0) {
+        platform.destroyed = true;
+        platform.active = false;
+        world.debris.push({ x: platform.x, y: platform.y, w: platform.w, h: Math.min(platform.h, 12), vy: 1.5, life: 150 });
+      }
+    }
+  }
+  for (const debris of world.debris) {
+    debris.life -= 1;
+    debris.vy += PHYSICS.gravity;
+    debris.y += debris.vy;
+    if (debris.vy > 0 && rectsOverlap(debris, world.player)) worldDamagePlayer(world, 'schiacciamento', audio);
+  }
+  world.debris = world.debris.filter((debris) => debris.life > 0 && debris.y < world.level.height + 30);
+
+  for (const spot of world.plantSpots) {
+    if (spot.timer > 0) {
+      spot.timer -= 1;
+      if (spot.timer === 0 && spot.growth < 3) {
+        spot.growth += 1;
+        spot.platform.active = true;
+        spot.platform.h = spot.growth * 12;
+        spot.platform.y = spot.y - spot.platform.h;
+        audio.play('plant');
+      }
+    }
+  }
+  for (const switchEntity of world.switches) switchEntity.cooldown = Math.max(0, switchEntity.cooldown - 1);
+
+  for (const bomb of world.bombs) worldUpdateBomb(world, bomb, audio);
+  world.bombs = world.bombs.filter((bomb) => !bomb.exploded);
+  for (const enemy of world.enemies) worldUpdateEnemy(world, enemy, audio);
+  for (const projectile of world.projectiles) worldUpdateProjectile(world, projectile, audio);
+  world.projectiles = world.projectiles.filter((projectile) => !projectile.dead);
+  for (const item of world.items) worldUpdateItem(world, item);
+  world.items = world.items.filter((item) => !item.collected);
+
+  for (const cloud of world.poisonClouds) {
+    cloud.life -= 1;
+    cloud.tick = (cloud.tick || 0) + 1;
+    if (cloud.tick % 20 === 0 && distanceBetween(worldCenter(cloud), worldCenter(world.player)) < cloud.radius + 8) {
+      worldApplyPoison(world, 12, audio);
+    }
+  }
+  world.poisonClouds = world.poisonClouds.filter((cloud) => cloud.life > 0);
+  for (const particle of world.particles) {
+    particle.life -= 1;
+    particle.vy += particle.gravity;
+    particle.x += particle.vx;
+    particle.y += particle.vy;
+  }
+  world.particles = world.particles.filter((particle) => particle.life > 0);
+  for (const explosion of world.explosions) explosion.life -= 1;
+  world.explosions = world.explosions.filter((explosion) => explosion.life > 0);
+
+  if (!world.player.dead) {
+    for (const enemy of world.enemies) {
+      if (enemy.dead || enemy.buried) continue;
+      if (!rectsOverlap(world.player, enemy) || world.player.stun > 0) continue;
+      const direction = sign(worldCenter(world.player).x - worldCenter(enemy).x) || 1;
+      world.player.vx = direction * 3;
+      world.player.vy = -2;
+      world.player.stun = PHYSICS.contactStunFrames;
+      audio.play('hurt');
+    }
+    for (const switchEntity of world.switches) {
+      const touching = rectsOverlap(world.player, switchEntity);
+      if (touching && !switchEntity.playerInside) worldToggleSwitch(world, switchEntity, audio);
+      switchEntity.playerInside = touching;
+    }
+    for (const trap of world.traps) {
+      if (rectsOverlap(world.player, trap)) worldDamagePlayer(world, 'trappola', audio);
+    }
+    const inAirless = world.airless.some((zone) => rectsOverlap(world.player, zone));
+    if (inAirless && world.player.powerups.immunity <= 0) {
+      world.player.suffocation += 1;
+      if (world.player.suffocation >= 180) worldDamagePlayer(world, 'soffocamento', audio);
+    } else {
+      world.player.suffocation = Math.max(0, world.player.suffocation - 2);
+    }
+    if (world.player.poison > 0) world.player.poison = Math.max(0, world.player.poison - 0.5);
+  }
+
+  for (const gear of world.gears) {
+    for (const body of [...world.enemies, ...world.bombs]) {
+      if (body.dead || body.exploded || body.buried) continue;
+      if (distanceBetween(worldCenter(body), gear) < gear.r + 12) body.vx += gear.dir * 0.06;
+    }
+  }
+
+  worldUpdateSurvival(world, audio);
+  if (world.level.winCondition === 'eliminazione') world.exitActive = world.enemies.every((enemy) => enemy.dead);
+  if (world.level.winCondition === 'raccolta') world.exitActive = world.hiddenCollected;
+  if (world.level.winCondition === 'sopravvivenza' && (world.mode === 'campaign' || world.mode === 'timeAttack')) world.exitActive = world.time >= world.level.targetTime;
+  if (!world.player.dead && world.exitActive && rectsOverlap(world.player, world.level.exit)) {
+    world.status = 'won';
+    audio.play('wave');
+  }
+  worldUpdateCamera(world);
+}
+
+
+// ---- game/render.js ----
+// Rendering Canvas 2D procedurale: sprite, ambientazioni, oscurita e CRT.
+function renderBackground(context, world, time) {
+  const theme = world.theme;
+  context.fillStyle = theme.sky;
+  context.fillRect(0, 0, VIEW_WIDTH, VIEW_HEIGHT);
+  const offset = -world.camera.x * 0.18;
+  context.save();
+  context.globalAlpha = 0.22;
+  context.fillStyle = theme.accent;
+  for (let index = 0; index < 12; index += 1) {
+    const x = ((index * 83 + offset) % (VIEW_WIDTH + 80)) - 40;
+    const y = 22 + (index * 37) % 170;
+    if (theme.id === 1) {
+      context.fillRect(x, y, 24, 18);
+      context.beginPath();
+      context.arc(x + 12, y + 9, 10, 0, Math.PI * 2);
+      context.fill();
+    } else if (theme.id === 2) {
+      context.beginPath();
+      context.arc(x, y, 5 + index % 4, 0, Math.PI * 2);
+      context.fill();
+    } else if (theme.id === 3) {
+      context.fillRect(x, y, 8, 28);
+      context.fillRect(x + 10, y + 4, 8, 24);
+    } else if (theme.id === 4 || theme.id === 5) {
+      context.fillRect(x, y, 34, 20);
+      context.fillRect(x + 4, y - 5, 26, 8);
+    } else if (theme.id === 6) {
+      context.fillRect(x, y, 30, 12);
+      context.fillRect(x + 4, y + 14, 30, 12);
+    } else if (theme.id === 7) {
+      context.fillRect(x, y, 44, 7);
+    } else if (theme.id === 8) {
+      context.beginPath();
+      context.arc(x, y, 10, 0, Math.PI * 2);
+      context.fill();
+      context.fillRect(x - 2, y, 4, 24);
+    } else if (theme.id === 9) {
+      context.fillRect(x, y, 36, 8);
+      context.beginPath();
+      context.arc(x + 18, y + 18, 9, 0, Math.PI * 2);
+      context.fill();
+    } else {
+      context.fillRect(x, y, 18, 24);
+      context.fillRect(x + 22, y + 8, 18, 24);
+    }
+  }
+  context.restore();
+  context.save();
+  context.globalAlpha = 0.08 + Math.sin(time * 0.02) * 0.02;
+  context.fillStyle = '#ffffff';
+  for (let y = 0; y < VIEW_HEIGHT; y += 16) context.fillRect(0, y, VIEW_WIDTH, 1);
+  context.restore();
+}
+
+function renderPlatform(context, world, platform) {
+  if (platform.destroyed || platform.h <= 0) return;
+  const theme = world.theme;
+  context.save();
+  if (!platform.active) context.globalAlpha = 0.25;
+  context.fillStyle = platform.plant ? '#4d9b45' : theme.platform;
+  context.fillRect(platform.x, platform.y, platform.w, platform.h);
+  context.fillStyle = '#00000030';
+  context.fillRect(platform.x, platform.y + platform.h - 3, platform.w, 3);
+  context.fillStyle = theme.accent;
+  context.fillRect(platform.x, platform.y, platform.w, 2);
+  if (platform.metal) {
+    context.fillStyle = '#ffffff90';
+    context.fillRect(platform.x + 4, platform.y + 3, platform.w - 8, 2);
+    context.fillStyle = '#77777790';
+    for (let x = platform.x + 8; x < platform.x + platform.w; x += 18) context.fillRect(x, platform.y + 5, 2, Math.max(2, platform.h - 7));
+  }
+  if (platform.slippery) {
+    context.fillStyle = '#e0f7ff90';
+    for (let x = platform.x + 6; x < platform.x + platform.w; x += 16) context.fillRect(x, platform.y + 4, 8, 2);
+  }
+  if (platform.breakable) {
+    context.fillStyle = '#f2c14e';
+    for (let x = platform.x + 4; x < platform.x + platform.w - 4; x += 12) context.fillRect(x, platform.y + 3, 7, platform.h - 5);
+  }
+  if (platform.bouncy) {
+    context.strokeStyle = '#ffe08a';
+    context.lineWidth = 2;
+    for (let x = platform.x + 8; x < platform.x + platform.w - 4; x += 16) {
+      context.beginPath();
+      context.moveTo(x, platform.y + platform.h);
+      context.lineTo(x + 4, platform.y + platform.h + 5);
+      context.lineTo(x + 8, platform.y + platform.h);
+      context.stroke();
+    }
+  }
+  if (platform.absorb || platform.pillow) {
+    context.fillStyle = platform.pillow ? '#ffb3c7' : '#6d4c6c';
+    context.fillRect(platform.x + 3, platform.y - 3, platform.w - 6, 5);
+  }
+  if (platform.fragile) {
+    context.strokeStyle = '#3f2d1f';
+    context.lineWidth = 1;
+    for (let x = platform.x + 10; x < platform.x + platform.w; x += 24) {
+      context.beginPath();
+      context.moveTo(x, platform.y);
+      context.lineTo(x + 5, platform.y + 5);
+      context.lineTo(x + 2, platform.y + platform.h);
+      context.stroke();
+    }
+  }
+  if (platform.conveyor) {
+    context.fillStyle = '#ffbf47';
+    const direction = Math.sign(platform.conveyor);
+    for (let x = platform.x + 8; x < platform.x + platform.w - 8; x += 20) {
+      context.beginPath();
+      context.moveTo(x, platform.y + 4);
+      context.lineTo(x + 6 * direction, platform.y + 7);
+      context.lineTo(x, platform.y + 10);
+      context.fill();
+    }
+  }
+  if (platform.plant) {
+    context.fillStyle = '#86c96b';
+    context.fillRect(platform.x + 3, platform.y, 3, platform.h);
+    context.fillRect(platform.x + 7, platform.y + 4, 3, Math.max(2, platform.h - 4));
+  }
+  context.restore();
+}
+
+function renderTardigrade(context, player, time, alpha = 1) {
+  if (player.dead || (player.invulnerable > 0 && Math.floor(time / 3) % 2 === 0)) return;
+  const centerX = player.x + player.w / 2;
+  const centerY = player.y + player.h / 2;
+  const left = centerX - 16;
+  const top = centerY - 16;
+  context.save();
+  context.globalAlpha = alpha * 0.82;
+  context.fillStyle = '#38bdf8';
+  context.beginPath();
+  context.ellipse(centerX, centerY + 2, 14, 12, 0, 0, Math.PI * 2);
+  context.fill();
+  context.fillStyle = '#7dd3fc';
+  context.beginPath();
+  context.ellipse(centerX - 3, centerY - 3, 9, 7, -0.2, 0, Math.PI * 2);
+  context.fill();
+  context.strokeStyle = '#0369a1';
+  context.lineWidth = 2;
+  for (let index = 0; index < 4; index += 1) {
+    const legY = top + 13 + index * 4;
+    const swing = Math.sin(time * 0.18 + index) * 1.5;
+    context.beginPath();
+    context.moveTo(left + 5, legY);
+    context.lineTo(left - 3 + swing, legY + 4);
+    context.moveTo(left + 27, legY);
+    context.lineTo(left + 35 - swing, legY + 4);
+    context.stroke();
+  }
+  context.fillStyle = '#ffffff';
+  context.beginPath();
+  context.arc(centerX - 5, centerY - 4, 3.5, 0, Math.PI * 2);
+  context.arc(centerX + 5, centerY - 4, 3.5, 0, Math.PI * 2);
+  context.fill();
+  context.fillStyle = '#0f172a';
+  const look = player.facing * 1.2;
+  context.beginPath();
+  context.arc(centerX - 5 + look, centerY - 4, 1.5, 0, Math.PI * 2);
+  context.arc(centerX + 5 + look, centerY - 4, 1.5, 0, Math.PI * 2);
+  context.fill();
+  context.fillStyle = '#e0f2fe90';
+  context.fillRect(left + 6, top + 5, 5, 2);
+  context.fillRect(left + 13, top + 3, 3, 2);
+  if (player.stun > 0) {
+    context.fillStyle = '#fde68a';
+    for (let index = 0; index < 3; index += 1) {
+      const angle = time * 0.15 + index * Math.PI * 2 / 3;
+      context.fillRect(centerX + Math.cos(angle) * 12 - 1, top - 4 + Math.sin(angle) * 3, 3, 3);
+    }
+  }
+  context.restore();
+}
+
+function renderEnemy(context, world, enemy, time) {
+  if (enemy.dead || enemy.buried || enemy.hidden) return;
+  const type = getEnemyType(enemy.type);
+  const centerX = enemy.x + enemy.w / 2;
+  const centerY = enemy.y + enemy.h / 2;
+  context.save();
+  if (enemy.phased && Math.floor(time / 4) % 2 === 0) context.globalAlpha = 0.25;
+  context.fillStyle = type.color;
+  context.strokeStyle = type.accent;
+  context.lineWidth = 2;
+  if (type.species === 'nematodi') {
+    for (let index = 0; index < 5; index += 1) {
+      context.beginPath();
+      context.arc(centerX - 10 + index * 5, centerY + Math.sin(time * 0.08 + index) * 3, 5 - index * 0.4, 0, Math.PI * 2);
+      context.fill();
+    }
+  } else if (type.species === 'acari') {
+    context.beginPath();
+    context.arc(centerX, centerY, 10, 0, Math.PI * 2);
+    context.fill();
+    for (let index = 0; index < 4; index += 1) {
+      const y = centerY - 8 + index * 5;
+      context.beginPath();
+      context.moveTo(centerX - 8, y);
+      context.lineTo(centerX - 16, y + 4);
+      context.moveTo(centerX + 8, y);
+      context.lineTo(centerX + 16, y + 4);
+      context.stroke();
+    }
+  } else if (type.species === 'ragni') {
+    context.beginPath();
+    context.arc(centerX, centerY, 9, 0, Math.PI * 2);
+    context.fill();
+    context.beginPath();
+    context.arc(centerX, centerY - 8, 5, 0, Math.PI * 2);
+    context.fill();
+    for (let index = 0; index < 4; index += 1) {
+      const y = centerY - 7 + index * 5;
+      context.beginPath();
+      context.moveTo(centerX - 7, y);
+      context.lineTo(centerX - 17, y - 4);
+      context.moveTo(centerX + 7, y);
+      context.lineTo(centerX + 17, y - 4);
+      context.stroke();
+    }
+  } else if (type.species === 'collemboli') {
+    context.beginPath();
+    context.ellipse(centerX, centerY, 11, 8, 0, 0, Math.PI * 2);
+    context.fill();
+    context.beginPath();
+    context.moveTo(centerX - 8, centerY + 5);
+    context.lineTo(centerX - 15, centerY + 13);
+    context.lineTo(centerX - 5, centerY + 10);
+    context.stroke();
+    context.fillRect(centerX - 5, centerY - 12, 3, 8);
+    context.fillRect(centerX + 3, centerY - 12, 3, 8);
+  } else if (type.species === 'larve') {
+    for (let index = 0; index < 4; index += 1) {
+      context.beginPath();
+      context.arc(centerX - 9 + index * 6, centerY + Math.sin(index) * 2, 6, 0, Math.PI * 2);
+      context.fill();
+    }
+    if (type.flying) {
+      context.fillStyle = '#ffffff90';
+      context.beginPath();
+      context.ellipse(centerX - 8, centerY - 10, 8, 4, -0.5, 0, Math.PI * 2);
+      context.ellipse(centerX + 8, centerY - 10, 8, 4, 0.5, 0, Math.PI * 2);
+      context.fill();
+    }
+  } else if (type.species === 'protozoi') {
+    context.beginPath();
+    context.ellipse(centerX, centerY, 13 + Math.sin(time * 0.06) * 2, 10, 0, 0, Math.PI * 2);
+    context.fill();
+    context.beginPath();
+    context.arc(centerX - 12, centerY + 4, 5, 0, Math.PI * 2);
+    context.arc(centerX + 12, centerY - 3, 4, 0, Math.PI * 2);
+    context.fill();
+  } else {
+    context.fillRect(centerX - 4, centerY - 2, 8, 14);
+    context.beginPath();
+    context.ellipse(centerX, centerY - 5, 14, 8, 0, Math.PI, 0);
+    context.fill();
+    context.fillStyle = type.accent;
+    context.fillRect(centerX - 9, centerY - 8, 3, 3);
+    context.fillRect(centerX + 5, centerY - 10, 3, 3);
+  }
+  if (enemy.armor > 0) {
+    context.fillStyle = '#e5e7eb';
+    context.fillRect(centerX - 10, centerY - 12, 20, 3);
+    for (let index = 0; index < enemy.armor; index += 1) context.fillRect(centerX - 8 + index * 6, centerY - 15, 4, 3);
+  }
+  context.fillStyle = '#111827';
+  context.fillRect(centerX - 5, centerY - 3, 2, 2);
+  context.fillRect(centerX + 4, centerY - 3, 2, 2);
+  context.restore();
+}
+
+function renderBomb(context, world, bomb, time) {
+  if (bomb.exploded) return;
+  const centerX = bomb.x + bomb.w / 2;
+  const centerY = bomb.y + bomb.h / 2;
+  context.save();
+  if (bomb.slime) {
+    context.fillStyle = '#65a30d';
+    context.beginPath();
+    context.ellipse(centerX, centerY + 3, 9, 6, 0, 0, Math.PI * 2);
+    context.fill();
+    context.fillStyle = '#d9f99d';
+    context.fillRect(centerX - 4, centerY, 3, 3);
+  } else {
+    context.fillStyle = '#27272a';
+    context.beginPath();
+    context.arc(centerX, centerY, 6, 0, Math.PI * 2);
+    context.fill();
+    context.strokeStyle = '#a16207';
+    context.lineWidth = 2;
+    context.beginPath();
+    context.moveTo(centerX + 3, centerY - 5);
+    context.quadraticCurveTo(centerX + 8, centerY - 12, centerX + 5, centerY - 15);
+    context.stroke();
+  }
+  if (bomb.fuseStarted) {
+    const flash = bomb.fuseTimer < 30 && Math.floor(time / 2) % 2 === 0;
+    context.fillStyle = flash ? '#ffffff' : '#fbbf24';
+    context.beginPath();
+    context.arc(centerX + 5, centerY - 15, 3 + Math.sin(time * 0.4), 0, Math.PI * 2);
+    context.fill();
+    context.globalAlpha = 0.18;
+    context.strokeStyle = '#f87171';
+    context.beginPath();
+    context.arc(centerX, centerY, 12 + (bomb.fuseDuration * 60 - bomb.fuseTimer) * 0.08, 0, Math.PI * 2);
+    context.stroke();
+  }
+  context.restore();
+}
+
+function renderWorldEntities(context, world, time) {
+  for (const trap of world.traps) {
+    context.fillStyle = '#94a3b8';
+    for (let x = trap.x; x < trap.x + trap.w; x += 10) {
+      context.beginPath();
+      context.moveTo(x, trap.y + trap.h);
+      context.lineTo(x + 5, trap.y);
+      context.lineTo(x + 10, trap.y + trap.h);
+      context.fill();
+    }
+  }
+  for (const zone of world.airless) {
+    context.fillStyle = '#7c3aed20';
+    context.fillRect(zone.x, zone.y, zone.w, zone.h);
+    context.fillStyle = '#c4b5fd60';
+    for (let index = 0; index < 5; index += 1) {
+      context.beginPath();
+      context.arc(zone.x + 10 + index * 13, zone.y + 12 + (index * 17) % 40, 3, 0, Math.PI * 2);
+      context.fill();
+    }
+  }
+  for (const platform of world.platforms) renderPlatform(context, world, platform);
+  for (const spot of world.plantSpots) {
+    if (spot.growth === 0) {
+      context.fillStyle = '#65a30d';
+      context.fillRect(spot.x - 2, spot.y - 5, 4, 5);
+    }
+  }
+  for (const switchEntity of world.switches) {
+    context.fillStyle = '#334155';
+    context.fillRect(switchEntity.x - 6, switchEntity.y, 12, 16);
+    context.fillStyle = switchEntity.on ? '#66e0d4' : '#f87171';
+    context.fillRect(switchEntity.x - 4, switchEntity.y + (switchEntity.on ? 2 : 8), 8, 5);
+  }
+  for (const candle of world.candles) {
+    context.fillStyle = '#f5e6c8';
+    context.fillRect(candle.x - 2, candle.y - 12, 4, 12);
+    context.fillStyle = '#ffc857';
+    context.beginPath();
+    context.arc(candle.x, candle.y - 15 + Math.sin(time * 0.2) * 1.5, 3, 0, Math.PI * 2);
+    context.fill();
+  }
+  for (const item of world.items) {
+    const itemData = getItemById(item.itemId);
+    const bob = item.hidden ? Math.sin(time * 0.05 + item.bob) : 0;
+    drawItemIcon(context, itemData, item.x + item.w / 2, item.y + item.h / 2 + bob, time);
+  }
+  for (const enemy of world.enemies) renderEnemy(context, world, enemy, time);
+  for (const blanket of world.blankets) {
+    context.fillStyle = '#c4b5fd90';
+    context.fillRect(blanket.x, blanket.y, blanket.w, blanket.h);
+    context.fillStyle = '#ffffff40';
+    for (let x = blanket.x + 4; x < blanket.x + blanket.w; x += 12) context.fillRect(x, blanket.y + 3, 6, 2);
+  }
+  for (const bomb of world.bombs) renderBomb(context, world, bomb, time);
+  for (const projectile of world.projectiles) {
+    const centerX = projectile.x + projectile.w / 2;
+    const centerY = projectile.y + projectile.h / 2;
+    if (projectile.kind === 'web') {
+      context.strokeStyle = '#f8fafc';
+      context.lineWidth = 1;
+      context.beginPath();
+      context.moveTo(centerX - 5, centerY - 5);
+      context.lineTo(centerX + 5, centerY + 5);
+      context.moveTo(centerX + 5, centerY - 5);
+      context.lineTo(centerX - 5, centerY + 5);
+      context.stroke();
+    } else {
+      context.fillStyle = projectile.poison ? '#84cc16' : '#fb923c';
+      context.beginPath();
+      context.arc(centerX, centerY, 4, 0, Math.PI * 2);
+      context.fill();
+    }
+  }
+  for (const afterimage of world.player.afterimages) renderTardigrade(context, { ...world.player, ...afterimage, dead: false, invulnerable: 0 }, time, afterimage.life / afterimage.maxLife * 0.25);
+  renderTardigrade(context, world.player, time);
+  for (const cloud of world.poisonClouds) {
+    context.fillStyle = '#65a30d35';
+    context.beginPath();
+    context.arc(cloud.x, cloud.y, cloud.radius, 0, Math.PI * 2);
+    context.fill();
+  }
+  for (const explosion of world.explosions) {
+    const progress = 1 - explosion.life / explosion.maxLife;
+    context.globalAlpha = 1 - progress;
+    context.fillStyle = '#fb923c';
+    context.beginPath();
+    context.arc(explosion.x, explosion.y, explosion.radius * progress, 0, Math.PI * 2);
+    context.fill();
+    context.strokeStyle = '#fef08a';
+    context.lineWidth = 3;
+    context.stroke();
+    context.globalAlpha = 1;
+  }
+  for (const debris of world.debris) {
+    context.fillStyle = '#806445';
+    context.fillRect(debris.x, debris.y, debris.w, debris.h);
+  }
+  for (const particle of world.particles) {
+    context.globalAlpha = clamp(particle.life / particle.maxLife, 0, 1);
+    context.fillStyle = particle.color;
+    context.fillRect(particle.x, particle.y, particle.size, particle.size);
+  }
+  context.globalAlpha = 1;
+  const exit = world.level.exit;
+  context.fillStyle = world.exitActive ? '#22c55e' : '#64748b';
+  context.fillRect(exit.x, exit.y, exit.w, exit.h);
+  context.fillStyle = '#0f172a';
+  context.fillRect(exit.x + 4, exit.y + 4, exit.w - 8, exit.h - 4);
+  if (world.exitActive) {
+    context.fillStyle = '#bbf7d0';
+    context.beginPath();
+    context.moveTo(exit.x + 6, exit.y + 8);
+    context.lineTo(exit.x + 14, exit.y + 12);
+    context.lineTo(exit.x + 6, exit.y + 16);
+    context.fill();
+  }
+}
+
+function renderDarkness(context, world, time) {
+  if (!world.theme.dark) return;
+  const player = world.player;
+  const x = player.x + player.w / 2 - world.camera.x;
+  const y = player.y + player.h / 2;
+  const gradient = context.createRadialGradient(x, y, 24, x, y, 130);
+  gradient.addColorStop(0, 'rgba(0,0,0,0)');
+  gradient.addColorStop(0.65, 'rgba(0,0,0,0.35)');
+  gradient.addColorStop(1, 'rgba(0,0,0,0.82)');
+  context.fillStyle = gradient;
+  context.fillRect(0, 0, VIEW_WIDTH, VIEW_HEIGHT);
+  context.save();
+  context.globalCompositeOperation = 'lighter';
+  for (const candle of world.candles) {
+    const candleX = candle.x - world.camera.x;
+    const candleY = candle.y - 15;
+    const glow = context.createRadialGradient(candleX, candleY, 2, candleX, candleY, 52);
+    glow.addColorStop(0, 'rgba(255,200,87,0.42)');
+    glow.addColorStop(1, 'rgba(255,200,87,0)');
+    context.fillStyle = glow;
+    context.fillRect(candleX - 52, candleY - 52, 104, 104);
+  }
+  context.restore();
+}
+
+function renderWorld(context, world, time, settings = {}) {
+  context.save();
+  renderBackground(context, world, time);
+  const shakeX = settings.shake && world.shake > 0 ? Math.sin(time * 1.7) * world.shake * 0.35 : 0;
+  const shakeY = settings.shake && world.shake > 0 ? Math.cos(time * 1.3) * world.shake * 0.25 : 0;
+  context.save();
+  context.translate(-Math.floor(world.camera.x) + shakeX, shakeY);
+  renderWorldEntities(context, world, time);
+  context.restore();
+  renderDarkness(context, world, time);
+  if (settings.crt) {
+    context.fillStyle = 'rgba(0,0,0,0.13)';
+    for (let y = 0; y < VIEW_HEIGHT; y += 2) context.fillRect(0, y, VIEW_WIDTH, 1);
+  }
+  context.restore();
+}
+
+
+// ---- ui/screens.js ----
+// Interfaccia in italiano con font pixel 5x7 generato via Canvas.
+function uiPanel(context, x, y, w, h, fill = '#0f172ae8', border = '#67e8f9') {
+  context.fillStyle = fill;
+  context.fillRect(x, y, w, h);
+  context.strokeStyle = border;
+  context.lineWidth = 1;
+  context.strokeRect(x + 0.5, y + 0.5, w - 1, h - 1);
+}
+
+function uiWrappedText(context, text, x, y, maxCharacters, options = {}) {
+  const words = String(text).split(' ');
+  const lines = [];
+  let line = '';
+  for (const word of words) {
+    const candidate = line ? `${line} ${word}` : word;
+    if (candidate.length > maxCharacters && line) {
+      lines.push(line);
+      line = word;
+    } else {
+      line = candidate;
+    }
+  }
+  if (line) lines.push(line);
+  lines.forEach((current, index) => drawPixelText(context, current, x, y + index * 9, options));
+  return lines.length;
+}
+
+function uiMenuList(context, items, selected, x, y, width = 220) {
+  items.forEach((item, index) => {
+    const active = index === selected;
+    if (active) {
+      context.fillStyle = '#67e8f933';
+      context.fillRect(x - 12, y + index * 18 - 3, width, 15);
+      drawPixelText(context, '>', x - 10, y + index * 18, { color: '#fbbf24', scale: 1 });
+    }
+    drawPixelText(context, item, x, y + index * 18, {
+      color: active ? '#ffffff' : '#94a3b8', scale: 1, shadow: '#000000',
+    });
+  });
+}
+
+function uiTitle(context, storage, time) {
+  context.fillStyle = '#082f49';
+  context.fillRect(0, 0, VIEW_WIDTH, VIEW_HEIGHT);
+  context.fillStyle = '#0c4a6e';
+  for (let index = 0; index < 12; index += 1) context.fillRect(index * 36, 0, 18, VIEW_HEIGHT);
+  drawPixelText(context, 'TARDIGRADO', VIEW_WIDTH / 2, 38, { color: '#7dd3fc', scale: 3, align: 'center', shadow: '#0c4a6e' });
+  drawPixelText(context, 'BOMBERS', VIEW_WIDTH / 2, 70, { color: '#fbbf24', scale: 4, align: 'center', shadow: '#7c2d12' });
+  drawPixelText(context, `RECORD ${String(storage.data.highScore).padStart(6, '0')}`, VIEW_WIDTH / 2, 112, { color: '#e0f2fe', scale: 1, align: 'center' });
+  if (Math.floor(time / 30) % 2 === 0) {
+    drawPixelText(context, 'PRESS START', VIEW_WIDTH / 2, 150, { color: '#ffffff', scale: 2, align: 'center', shadow: '#000000' });
+  }
+  drawPixelText(context, 'Z / INVIO / GAMEPAD A', VIEW_WIDTH / 2, 190, { color: '#94a3b8', scale: 1, align: 'center' });
+  context.fillStyle = '#38bdf8';
+  context.beginPath();
+  context.ellipse(54, 174 + Math.sin(time * 0.05) * 3, 16, 12, 0, 0, Math.PI * 2);
+  context.fill();
+  context.fillStyle = '#27272a';
+  context.beginPath();
+  context.arc(326, 174, 10, 0, Math.PI * 2);
+  context.fill();
+  context.strokeStyle = '#fbbf24';
+  context.beginPath();
+  context.moveTo(332, 164);
+  context.lineTo(338, 154);
+  context.stroke();
+}
+
+function uiMainMenu(context, selected, storage) {
+  context.fillStyle = '#082f49';
+  context.fillRect(0, 0, VIEW_WIDTH, VIEW_HEIGHT);
+  drawPixelText(context, 'TARDIGRADO BOMBERS', VIEW_WIDTH / 2, 16, { color: '#7dd3fc', scale: 2, align: 'center' });
+  uiPanel(context, 62, 42, 260, 142);
+  uiMenuList(context, ['CAMPAGNA', 'TIME ATTACK', 'SOPRAVIVENZA', 'PUNTEGGIO A CATENA', 'OPZIONI', 'CLASSIFICHE'], selected, 92, 58, 210);
+  drawPixelText(context, `RECORD ${storage.data.highScore}`, VIEW_WIDTH / 2, 202, { color: '#fbbf24', scale: 1, align: 'center' });
+}
+
+function uiAreaMap(context, selectedArea, storage, mode) {
+  context.fillStyle = '#082f49';
+  context.fillRect(0, 0, VIEW_WIDTH, VIEW_HEIGHT);
+  drawPixelText(context, mode === 'timeAttack' ? 'TIME ATTACK - SCEGLI AREA' : 'CAMPAGNA - MAPPA MONDIALE', VIEW_WIDTH / 2, 10, { color: '#7dd3fc', scale: 1, align: 'center' });
+  AREA_THEMES.forEach((area, index) => {
+    const column = index % 2;
+    const row = Math.floor(index / 2);
+    const x = 18 + column * 184;
+    const y = 28 + row * 31;
+    const active = index === selectedArea;
+    const completed = storage.data.progress.completed.filter((id) => id > area.id * 10 - 10 && id <= area.id * 10).length;
+    uiPanel(context, x, y, 164, 25, active ? '#155e75' : '#0f172a', active ? '#fbbf24' : '#334155');
+    drawPixelText(context, `${area.id}. ${area.name}`, x + 6, y + 4, { color: active ? '#ffffff' : '#cbd5e1', scale: 1 });
+    drawPixelText(context, `${completed}/10`, x + 6, y + 14, { color: '#94a3b8', scale: 1 });
+  });
+  const area = AREA_THEMES[selectedArea];
+  uiWrappedText(context, area.rule, 18, 188, 58, { color: '#fbbf24', scale: 1 });
+  drawPixelText(context, 'X: INDIETRO', VIEW_WIDTH - 12, 214, { color: '#94a3b8', scale: 1, align: 'right' });
+}
+
+function uiLevelSelect(context, areaId, selectedLevel, storage, mode) {
+  const area = AREA_THEMES[areaId - 1];
+  context.fillStyle = area.sky;
+  context.fillRect(0, 0, VIEW_WIDTH, VIEW_HEIGHT);
+  context.fillStyle = '#0f172acc';
+  context.fillRect(0, 0, VIEW_WIDTH, 30);
+  drawPixelText(context, `${area.id}. ${area.name}`, 12, 8, { color: '#ffffff', scale: 2 });
+  drawPixelText(context, mode === 'timeAttack' ? 'TIME ATTACK' : 'SCEGLI STAGE', VIEW_WIDTH - 12, 10, { color: '#fbbf24', scale: 1, align: 'right' });
+  for (let index = 0; index < 10; index += 1) {
+    const id = areaId * 10 - 10 + index + 1;
+    const column = index % 5;
+    const row = Math.floor(index / 5);
+    const x = 18 + column * 72;
+    const y = 44 + row * 58;
+    const active = index === selectedLevel;
+    const locked = id > storage.data.progress.unlocked;
+    const completed = storage.data.progress.completed.includes(id);
+    uiPanel(context, x, y, 62, 48, active ? '#155e75' : '#0f172a', active ? '#fbbf24' : '#334155');
+    drawPixelText(context, locked ? 'X' : String(index + 1).padStart(2, '0'), x + 31, y + 8, { color: locked ? '#64748b' : '#ffffff', scale: 2, align: 'center' });
+    drawPixelText(context, completed ? 'FATTO' : locked ? 'BLOCCATO' : 'NUOVO', x + 31, y + 30, { color: completed ? '#86efac' : '#94a3b8', scale: 1, align: 'center' });
+  }
+  context.fillStyle = '#0f172acc';
+  context.fillRect(0, 158, VIEW_WIDTH, 66);
+  uiWrappedText(context, area.rule, 18, 166, 58, { color: '#ffffff', scale: 1 });
+  drawPixelText(context, 'Z: GIOCA   X: INDIETRO', VIEW_WIDTH / 2, 208, { color: '#fbbf24', scale: 1, align: 'center' });
+}
+
+function uiOptions(context, selected, storage, input, remapChoice = 'left') {
+  context.fillStyle = '#082f49';
+  context.fillRect(0, 0, VIEW_WIDTH, VIEW_HEIGHT);
+  drawPixelText(context, 'OPZIONI', VIEW_WIDTH / 2, 14, { color: '#7dd3fc', scale: 2, align: 'center' });
+  const settings = storage.data.settings;
+  const rows = [
+    `SFX: ${Math.round(settings.sfx * 100)}%`,
+    `MUSICA: ${Math.round(settings.music * 100)}%`,
+    `SCREEN SHAKE: ${settings.shake ? 'SI' : 'NO'}`,
+    `FILTRO CRT: ${settings.crt ? 'SI' : 'NO'}`,
+    `RIMAPPA: ${remapChoice.toUpperCase()}`,
+    'INDIETRO',
+  ];
+  uiPanel(context, 48, 40, 288, 142);
+  uiMenuList(context, rows, selected, 72, 56, 240);
+  if (input.remapAction) {
+    drawPixelText(context, `PREMI UN TASTO PER ${input.remapAction.toUpperCase()}`, VIEW_WIDTH / 2, 194, { color: '#fbbf24', scale: 1, align: 'center' });
+  } else {
+    drawPixelText(context, 'FRECCE: REGOLA   Z: SELEZIONA   X: INDIETRO', VIEW_WIDTH / 2, 202, { color: '#94a3b8', scale: 1, align: 'center' });
+  }
+}
+
+function uiHUD(context, world) {
+  const player = world.player;
+  context.fillStyle = '#0f172acc';
+  context.fillRect(0, 0, VIEW_WIDTH, 22);
+  drawPixelText(context, `VITE ${player.lives}`, 6, 4, { color: '#7dd3fc', scale: 1 });
+  drawPixelText(context, `PUNTEGGIO ${String(world.score).padStart(6, '0')}`, 70, 4, { color: '#ffffff', scale: 1 });
+  drawPixelText(context, `X${world.multiplier}`, 238, 4, { color: world.multiplier > 1 ? '#fbbf24' : '#94a3b8', scale: 1 });
+  const timer = world.mode === 'survival' || world.mode === 'chain' ? `ONDA ${world.survival.wave}` : formatTime(world.time);
+  drawPixelText(context, timer, VIEW_WIDTH - 6, 4, { color: '#ffffff', scale: 1, align: 'right' });
+  drawPixelText(context, world.level.name, 6, 13, { color: '#94a3b8', scale: 1 });
+  if (player.poison > 0) drawPixelText(context, `VELENO ${Math.floor(player.poison)}%`, 170, 13, { color: '#a3e635', scale: 1 });
+  if (player.suffocation > 0) drawPixelText(context, 'ARIA RARA', 270, 13, { color: '#c4b5fd', scale: 1 });
+
+  const effects = Object.entries(player.powerups);
+  if (effects.length) {
+    context.fillStyle = '#0f172acc';
+    context.fillRect(0, VIEW_HEIGHT - 20, VIEW_WIDTH, 20);
+    effects.slice(0, 12).forEach(([effect, frames], index) => {
+      const item = ITEM_CATALOG.find((candidate) => candidate.effect.type === effect);
+      const x = 8 + index * 30;
+      if (item) drawItemIcon(context, item, x + 6, VIEW_HEIGHT - 10, world.time);
+      context.fillStyle = '#334155';
+      context.fillRect(x + 14, VIEW_HEIGHT - 13, 12, 3);
+      context.fillStyle = item?.accent || '#67e8f9';
+      context.fillRect(x + 14, VIEW_HEIGHT - 13, 12 * clamp01(frames / 600), 3);
+    });
+  }
+}
+
+function clamp01(value) {
+  return Math.max(0, Math.min(1, value));
+}
+
+function uiPause(context, selected) {
+  context.fillStyle = '#0f172acc';
+  context.fillRect(0, 0, VIEW_WIDTH, VIEW_HEIGHT);
+  uiPanel(context, 92, 58, 200, 104);
+  drawPixelText(context, 'PAUSA', VIEW_WIDTH / 2, 70, { color: '#7dd3fc', scale: 2, align: 'center' });
+  uiMenuList(context, ['RIPRENDI', 'OPZIONI', 'ESCI AL MENU'], selected, 122, 100, 140);
+}
+
+function uiGameOver(context, world, selected, storage) {
+  context.fillStyle = '#450a0acc';
+  context.fillRect(0, 0, VIEW_WIDTH, VIEW_HEIGHT);
+  uiPanel(context, 62, 34, 260, 160, '#0f172a', '#f87171');
+  drawPixelText(context, 'GAME OVER', VIEW_WIDTH / 2, 46, { color: '#f87171', scale: 3, align: 'center' });
+  const causes = {
+    esplosione: 'ESPLOSIONE', ferimento: 'FERIMENTO', avvelenamento: 'AVVELENAMENTO',
+    caduta: 'CADUTA', trappola: 'TRAPPOLA', schiacciamento: 'SCHIACCIAMENTO', soffocamento: 'SOFFOCAMENTO', vuoto: 'VUOTO',
+  };
+  drawPixelText(context, `CAUSA: ${causes[world.player.deathCause] || 'SCONOSCIUTA'}`, VIEW_WIDTH / 2, 78, { color: '#fbbf24', scale: 1, align: 'center' });
+  drawPixelText(context, `PUNTEGGIO ${world.score}`, VIEW_WIDTH / 2, 92, { color: '#ffffff', scale: 1, align: 'center' });
+  uiMenuList(context, ['CONTINUA (ILLIMITATO)', 'CLASSIFICA', 'MENU'], selected, 92, 116, 200);
+  drawPixelText(context, `RECORD ${storage.data.highScore}`, VIEW_WIDTH / 2, 184, { color: '#94a3b8', scale: 1, align: 'center' });
+}
+
+function uiLevelComplete(context, world) {
+  context.fillStyle = '#052e16cc';
+  context.fillRect(0, 0, VIEW_WIDTH, VIEW_HEIGHT);
+  uiPanel(context, 52, 42, 280, 140, '#0f172a', '#86efac');
+  drawPixelText(context, 'STAGE COMPLETATO', VIEW_WIDTH / 2, 56, { color: '#86efac', scale: 2, align: 'center' });
+  drawPixelText(context, world.level.name, VIEW_WIDTH / 2, 82, { color: '#ffffff', scale: 1, align: 'center' });
+  drawPixelText(context, `PUNTEGGIO ${world.score}`, VIEW_WIDTH / 2, 102, { color: '#fbbf24', scale: 1, align: 'center' });
+  drawPixelText(context, `TEMPO ${formatTime(world.time)}`, VIEW_WIDTH / 2, 116, { color: '#ffffff', scale: 1, align: 'center' });
+  drawPixelText(context, 'Z: CONTINUA', VIEW_WIDTH / 2, 154, { color: '#94a3b8', scale: 1, align: 'center' });
+}
+
+function uiRankings(context, storage, mode = 'campaign', levelId = null) {
+  context.fillStyle = '#082f49';
+  context.fillRect(0, 0, VIEW_WIDTH, VIEW_HEIGHT);
+  drawPixelText(context, 'CLASSIFICHE LOCALI', VIEW_WIDTH / 2, 14, { color: '#7dd3fc', scale: 2, align: 'center' });
+  uiPanel(context, 42, 40, 300, 154);
+  drawPixelText(context, `RECORD GENERALE: ${storage.data.highScore}`, 58, 54, { color: '#fbbf24', scale: 1 });
+  drawPixelText(context, `SOPRAVIVENZA: ONDA ${storage.data.records.survival}`, 58, 72, { color: '#ffffff', scale: 1 });
+  drawPixelText(context, `CATENA: ${storage.data.records.chain}`, 58, 88, { color: '#ffffff', scale: 1 });
+  drawPixelText(context, levelId ? `TIME ATTACK STAGE ${levelId}` : 'TIME ATTACK', 58, 110, { color: '#7dd3fc', scale: 1 });
+  const records = levelId ? storage.data.records.timeAttack[levelId] || [] : Object.entries(storage.data.records.timeAttack).flatMap(([id, times]) => times.map((time) => ({ id: Number(id), time }))).sort((a, b) => a.time - b.time).slice(0, 5);
+  if (!records.length) drawPixelText(context, 'NESSUN TEMPO REGISTRATO', 58, 130, { color: '#94a3b8', scale: 1 });
+  records.slice(0, 5).forEach((record, index) => {
+    const time = typeof record === 'number' ? record : record.time;
+    const id = typeof record === 'number' ? levelId : record.id;
+    drawPixelText(context, `${index + 1}. STAGE ${id}  ${formatTime(time)}`, 58, 130 + index * 11, { color: '#ffffff', scale: 1 });
+  });
+  drawPixelText(context, 'X: INDIETRO', VIEW_WIDTH / 2, 208, { color: '#94a3b8', scale: 1, align: 'center' });
+}
+
+
+// ---- main.js ----
+// Macchina a stati: titoli, mappe, modalita, pause, continue e persistenza.
+function startGame() {
+  const canvas = document.getElementById('game');
+  const { context } = createCanvasScaler(canvas, VIEW_WIDTH, VIEW_HEIGHT);
+  const storage = createStorage();
+  const input = createInputManager(storage);
+  const audio = createAudioSystem(storage);
+  const game = {
+    screen: 'title', time: 0, menuIndex: 0, areaIndex: 0, levelIndex: 0,
+    mode: 'campaign', world: null, pauseIndex: 0, optionsIndex: 0,
+    optionsReturn: 'menu', gameOverIndex: 0, rankingsReturn: 'menu',
+    rankingsLevelId: null, remapChoice: 'left', remapActive: false,
+  };
+
+  const unlockAudio = () => audio.unlock();
+  window.addEventListener('keydown', unlockAudio, { once: true });
+  window.addEventListener('pointerdown', unlockAudio, { once: true });
+
+  const startWorld = (level, mode) => {
+    game.world = createWorld(level, mode);
+    game.mode = mode;
+    game.screen = 'playing';
+    audio.setMusic('gameplay');
+    audio.play('ui');
+  };
+
+  const saveHighScore = () => {
+    if (!game.world) return;
+    if (game.world.score > storage.data.highScore) {
+      storage.data.highScore = game.world.score;
+      storage.save();
+    }
+  };
+
+  const finishWorld = () => {
+    const world = game.world;
+    storage.data.highScore = Math.max(storage.data.highScore, world.score);
+    if (game.mode === 'campaign') {
+      if (!storage.data.progress.completed.includes(world.level.id)) storage.data.progress.completed.push(world.level.id);
+      storage.data.progress.unlocked = Math.max(storage.data.progress.unlocked, Math.min(100, world.level.id + 1));
+    }
+    if (game.mode === 'timeAttack') {
+      const key = String(world.level.id);
+      const records = storage.data.records.timeAttack[key] || [];
+      records.push(world.time);
+      records.sort((a, b) => a - b);
+      storage.data.records.timeAttack[key] = records.slice(0, 5);
+    }
+    storage.save();
+    game.screen = 'levelComplete';
+  };
+
+  const failWorld = () => {
+    const world = game.world;
+    storage.data.highScore = Math.max(storage.data.highScore, world.score);
+    if (game.mode === 'survival') storage.data.records.survival = Math.max(storage.data.records.survival, world.survival.wave);
+    if (game.mode === 'chain') storage.data.records.chain = Math.max(storage.data.records.chain, world.score);
+    storage.save();
+    game.gameOverIndex = 0;
+    game.screen = 'gameOver';
+  };
+
+  const update = () => {
+    game.time += 1;
+    input.update();
+    if (input.anyPressed()) audio.unlock();
+    const menuMusic = !['playing', 'paused', 'levelComplete', 'gameOver'].includes(game.screen);
+    audio.setMusic(menuMusic ? 'menu' : 'gameplay');
+    audio.update();
+
+    if (game.screen === 'title') {
+      if (input.wasPressed('confirm') || input.wasPressed('jump')) {
+        game.screen = 'menu';
+        game.menuIndex = 0;
+        audio.play('ui');
+      }
+    } else if (game.screen === 'menu') {
+      if (input.wasPressed('up')) game.menuIndex = (game.menuIndex + 5) % 6;
+      if (input.wasPressed('down')) game.menuIndex = (game.menuIndex + 1) % 6;
+      if (input.wasPressed('cancel')) game.screen = 'title';
+      if (input.wasPressed('confirm')) {
+        audio.play('ui');
+        if (game.menuIndex === 0) {
+          game.mode = 'campaign';
+          game.areaIndex = 0;
+          game.screen = 'areas';
+        } else if (game.menuIndex === 1) {
+          game.mode = 'timeAttack';
+          game.areaIndex = 0;
+          game.screen = 'areas';
+        } else if (game.menuIndex === 2) {
+          startWorld(SURVIVAL_ARENA, 'survival');
+        } else if (game.menuIndex === 3) {
+          startWorld(SURVIVAL_ARENA, 'chain');
+        } else if (game.menuIndex === 4) {
+          game.optionsReturn = 'menu';
+          game.optionsIndex = 0;
+          game.screen = 'options';
+        } else {
+          game.rankingsReturn = 'menu';
+          game.rankingsLevelId = null;
+          game.screen = 'rankings';
+        }
+      }
+    } else if (game.screen === 'areas') {
+      if (input.wasPressed('left') && game.areaIndex % 2 === 1) game.areaIndex -= 1;
+      if (input.wasPressed('right') && game.areaIndex % 2 === 0) game.areaIndex = Math.min(9, game.areaIndex + 1);
+      if (input.wasPressed('up')) game.areaIndex = Math.max(0, game.areaIndex - 2);
+      if (input.wasPressed('down')) game.areaIndex = Math.min(9, game.areaIndex + 2);
+      if (input.wasPressed('cancel')) game.screen = 'menu';
+      if (input.wasPressed('confirm')) {
+        game.levelIndex = 0;
+        game.screen = 'levels';
+        audio.play('ui');
+      }
+    } else if (game.screen === 'levels') {
+      const row = Math.floor(game.levelIndex / 5);
+      const column = game.levelIndex % 5;
+      if (input.wasPressed('left')) game.levelIndex = row * 5 + Math.max(0, column - 1);
+      if (input.wasPressed('right')) game.levelIndex = row * 5 + Math.min(4, column + 1);
+      if (input.wasPressed('up')) game.levelIndex = Math.max(0, game.levelIndex - 5);
+      if (input.wasPressed('down')) game.levelIndex = Math.min(9, game.levelIndex + 5);
+      if (input.wasPressed('cancel')) game.screen = 'areas';
+      if (input.wasPressed('confirm')) {
+        const id = game.areaIndex * 10 + game.levelIndex + 1;
+        if (id <= storage.data.progress.unlocked) startWorld(getLevelById(id), game.mode);
+        else audio.play('hurt');
+      }
+    } else if (game.screen === 'options') {
+      if (input.remapAction) {
+        game.remapActive = true;
+      } else if (game.remapActive) {
+        game.remapActive = false;
+        audio.play('ui');
+      } else {
+        if (input.wasPressed('up')) game.optionsIndex = (game.optionsIndex + 5) % 6;
+        if (input.wasPressed('down')) game.optionsIndex = (game.optionsIndex + 1) % 6;
+        const settings = storage.data.settings;
+        const adjust = (direction) => {
+          if (game.optionsIndex === 0) settings.sfx = Math.max(0, Math.min(1, settings.sfx + direction * 0.1));
+          if (game.optionsIndex === 1) settings.music = Math.max(0, Math.min(1, settings.music + direction * 0.1));
+          if (game.optionsIndex === 2) settings.shake = !settings.shake;
+          if (game.optionsIndex === 3) settings.crt = !settings.crt;
+          if (game.optionsIndex === 4) {
+            const actions = ['left', 'right', 'up', 'down', 'jump', 'bomb'];
+            const index = actions.indexOf(game.remapChoice);
+            game.remapChoice = actions[(index + direction + actions.length) % actions.length];
+          }
+          storage.save();
+          audio.play('ui');
+        };
+        if (input.wasPressed('left')) adjust(-1);
+        if (input.wasPressed('right')) adjust(1);
+        if (input.wasPressed('confirm')) {
+          if (game.optionsIndex === 4) {
+            input.beginRemap(game.remapChoice);
+            game.remapActive = true;
+          } else if (game.optionsIndex === 5) {
+            game.screen = game.optionsReturn;
+          } else {
+            adjust(1);
+          }
+        }
+        if (input.wasPressed('cancel')) {
+          if (game.optionsIndex === 4) input.cancelRemap();
+          else game.screen = game.optionsReturn;
+        }
+      }
+    } else if (game.screen === 'playing') {
+      if (input.wasPressed('pause')) {
+        game.pauseIndex = 0;
+        game.screen = 'paused';
+        audio.play('ui');
+      } else {
+        updateWorld(game.world, input, audio);
+        saveHighScore();
+        if (game.world.status === 'won') finishWorld();
+        if (game.world.status === 'gameover') failWorld();
+      }
+    } else if (game.screen === 'paused') {
+      if (input.wasPressed('up')) game.pauseIndex = (game.pauseIndex + 2) % 3;
+      if (input.wasPressed('down')) game.pauseIndex = (game.pauseIndex + 1) % 3;
+      if (input.wasPressed('cancel') || (input.wasPressed('confirm') && game.pauseIndex === 0)) game.screen = 'playing';
+      if (input.wasPressed('confirm')) {
+        if (game.pauseIndex === 1) {
+          game.optionsReturn = 'paused';
+          game.optionsIndex = 0;
+          game.screen = 'options';
+        } else if (game.pauseIndex === 2) {
+          game.screen = 'menu';
+          game.world = null;
+        }
+      }
+    } else if (game.screen === 'levelComplete') {
+      if (input.wasPressed('confirm') || input.wasPressed('cancel')) {
+        if (game.mode === 'campaign' && game.world.level.id < 100) startWorld(getLevelById(game.world.level.id + 1), 'campaign');
+        else if (game.mode === 'timeAttack') game.screen = 'levels';
+        else {
+          game.screen = 'menu';
+          game.world = null;
+        }
+      }
+    } else if (game.screen === 'gameOver') {
+      if (input.wasPressed('up')) game.gameOverIndex = (game.gameOverIndex + 2) % 3;
+      if (input.wasPressed('down')) game.gameOverIndex = (game.gameOverIndex + 1) % 3;
+      if (input.wasPressed('confirm')) {
+        if (game.gameOverIndex === 0) {
+          continueWorld(game.world);
+          game.screen = 'playing';
+        } else if (game.gameOverIndex === 1) {
+          game.rankingsReturn = 'gameOver';
+          game.rankingsLevelId = game.world.level.id;
+          game.screen = 'rankings';
+        } else {
+          game.screen = 'menu';
+          game.world = null;
+        }
+      }
+      if (input.wasPressed('cancel')) {
+        game.screen = 'menu';
+        game.world = null;
+      }
+    } else if (game.screen === 'rankings') {
+      if (input.wasPressed('confirm') || input.wasPressed('cancel')) game.screen = game.rankingsReturn;
+    }
+    input.endFrame();
+  };
+
+  const render = () => {
+    context.fillStyle = '#000000';
+    context.fillRect(0, 0, VIEW_WIDTH, VIEW_HEIGHT);
+    if (game.screen === 'title') uiTitle(context, storage, game.time);
+    else if (game.screen === 'menu') uiMainMenu(context, game.menuIndex, storage);
+    else if (game.screen === 'areas') uiAreaMap(context, game.areaIndex, storage, game.mode);
+    else if (game.screen === 'levels') uiLevelSelect(context, game.areaIndex + 1, game.levelIndex, storage, game.mode);
+    else if (game.screen === 'options') uiOptions(context, game.optionsIndex, storage, input, game.remapChoice);
+    else if (game.screen === 'rankings') uiRankings(context, storage, game.mode, game.rankingsLevelId);
+    else if (game.world) {
+      renderWorld(context, game.world, game.time, storage.data.settings);
+      uiHUD(context, game.world);
+      if (game.screen === 'paused') uiPause(context, game.pauseIndex);
+      if (game.screen === 'levelComplete') uiLevelComplete(context, game.world);
+      if (game.screen === 'gameOver') uiGameOver(context, game.world, game.gameOverIndex, storage);
+    }
+  };
+
+  createFixedLoop(update, render).start();
+}
+
+startGame();
+
+  </script>
+</body>
+</html>
